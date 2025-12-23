@@ -21,13 +21,21 @@ class ClientPurpose(models.Model):
         return f"Client {self.client_id} - {self.purpose.name}"
 
 
+
+
+
+
 class Project(models.Model):
     name = models.CharField(max_length=100)
-    organization_id = models.IntegerField(null=False, blank=False)  
-    company_id = models.IntegerField(null=True, blank=True)       
-    entity_id = models.IntegerField(null=True, blank=True)        
+    organization_id = models.IntegerField(null=False, blank=False)
+    company_id = models.IntegerField(null=True, blank=True)
+    entity_id = models.IntegerField(null=True, blank=True)
     image = models.ImageField(upload_to='project_images/', default='project_images/Project.png')
-    created_by = models.IntegerField() 
+    created_by = models.IntegerField()
+    skip_supervisory = models.BooleanField(default=False)
+    checklist_repoetory= models.BooleanField(default=False)
+    maker_to_chechker=models.BooleanField(default=False)
+
 
     def clean(self):
         owners = [self.organization_id, self.company_id, self.entity_id]
@@ -36,15 +44,28 @@ class Project(models.Model):
 
     def __str__(self):
         return f"{self.name} (Org: {self.organization_id}, Co: {self.company_id}, Ent: {self.entity_id})"
-    
-    
+
+
+
+
+
+
+
+
+
+from django.db.models import Q  
+
 class Purpose(models.Model):
     project = models.ForeignKey(Project, on_delete=models.CASCADE)
-    name = models.ForeignKey(ClientPurpose,on_delete=models.CASCADE, related_name='purposes')
+    name = models.ForeignKey(ClientPurpose, on_delete=models.CASCADE, related_name='purposes')
     is_active = models.BooleanField(default=True)
+    is_current = models.BooleanField(default=False)
 
-    # class Meta:
-    #     unique_together = ('project', 'purpose')
+    class Meta:
+        unique_together = ('project', 'name')
+        constraints = [
+            models.UniqueConstraint(fields=['project'], condition=Q(is_current=True), name='unique_current_purpose_per_project')
+        ]
 
     def __str__(self):
         return f"{self.project.name}  {self.name}"
@@ -54,6 +75,7 @@ class Phase(models.Model):
     project = models.ForeignKey(Project, on_delete=models.CASCADE, related_name='phases')
     purpose = models.ForeignKey(Purpose, on_delete=models.CASCADE, related_name='phases')
     name = models.CharField(max_length=100)
+    sequence = models.PositiveIntegerField(default=1)
     is_active = models.BooleanField(default=True)
 
     def __str__(self):
@@ -192,4 +214,151 @@ class TransferRule(models.Model):
 
     def __str__(self):
         return f"TransferRule for {self.project.name}"
-    
+
+
+
+from django.db.models import Q, F
+from django.core.validators import MinValueValidator
+from datetime import timedelta
+from django.utils import timezone
+
+
+
+SCHEDULE_STATUS_CHOICES = [
+    ("PENDING", "Pending"),
+    ("COMPLETED", "Completed"),
+    ("REJECTED", "Rejected"),
+]
+
+
+class Schedule(models.Model):
+    """
+    A scheduled window tied to a specific project/purpose/phase/stage.
+    Uses DateField as requested; switch to DateTimeField if you need times.
+    """
+    project = models.ForeignKey('Project', on_delete=models.CASCADE, related_name='schedules')
+    purpose = models.ForeignKey('Purpose', on_delete=models.CASCADE, related_name='schedules')
+    phase   = models.ForeignKey('Phase',   on_delete=models.CASCADE, related_name='schedules')
+    stage   = models.ForeignKey('Stage',   on_delete=models.CASCADE, related_name='schedules')
+
+    start_date = models.DateField()
+    end_date   = models.DateField()
+
+    # “remind before in days”
+    remind_before_days = models.PositiveSmallIntegerField(default=0, validators=[MinValueValidator(0)])
+
+    status = models.CharField(max_length=10, choices=SCHEDULE_STATUS_CHOICES, default="PENDING", db_index=True)
+    rejected_by_id = models.IntegerField(null=True, blank=True)
+
+    is_active  = models.BooleanField(default=True)
+    created_by = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        # Fast lookups and a guard that end >= start
+        indexes = [
+            models.Index(fields=['project', 'purpose', 'phase', 'stage']),
+            models.Index(fields=['start_date', 'end_date']),
+            models.Index(fields=['is_active']),
+            models.Index(fields=['status']),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                check=Q(end_date__gte=F('start_date')),
+                name='schedule_end_on_or_after_start'
+            ),
+        ]
+
+    def clean(self):
+        # 1) date ordering
+        if self.end_date and self.start_date and self.end_date < self.start_date:
+            raise ValidationError("end_date must be the same as or after start_date.")
+
+        # 2) cross-consistency (everything must belong to the same project/purpose/phase)
+        if self.purpose.project_id != self.project_id:
+            raise ValidationError("Purpose does not belong to the selected Project.")
+        if self.phase.project_id != self.project_id or self.phase.purpose_id != self.purpose_id:
+            raise ValidationError("Phase does not match the selected Project/Purpose.")
+        if (
+            self.stage.project_id != self.project_id
+            or self.stage.purpose_id != self.purpose_id
+            or self.stage.phase_id != self.phase_id
+        ):
+            raise ValidationError("Stage does not match the selected Project/Purpose/Phase.")
+
+    @property
+    def reminder_date(self):
+        """
+        Computed helper (not stored): the calendar date on which to send a reminder.
+        Returns a date or None if start_date is missing.
+        """
+        if not self.start_date:
+            return None
+        return self.start_date - timedelta(days=self.remind_before_days)
+
+    def __str__(self):
+        return (
+            f"Schedule: {self.project.name} / {self.purpose_id} / "
+            f"{self.phase.name} / {self.stage.name} [{self.start_date} → {self.end_date}]"
+        )
+
+
+
+
+class SchedulePerson(models.Model):
+    """
+    Assignees for a schedule.
+    Kept as an integer user_id to match your existing pattern.
+    If you later want FK to a User model, replace with:
+      user = models.ForeignKey('accounts.User', on_delete=models.CASCADE)
+    """
+    schedule  = models.ForeignKey('Schedule', on_delete=models.CASCADE, related_name='assignees')
+    user_id   = models.IntegerField()
+    is_active = models.BooleanField(default=True)
+    assigned_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('schedule', 'user_id')
+        indexes = [
+            models.Index(fields=['schedule']),
+            models.Index(fields=['user_id']),
+            models.Index(fields=['is_active']),
+        ]
+
+    def __str__(self):
+        return f"SchedulePerson: schedule={self.schedule_id} user={self.user_id} active={self.is_active}"
+
+
+class ScheduleMapping(models.Model):
+    """
+    Arbitrary mapping data for a schedule (SQLite JSONField is supported in Django 5).
+    Example shape:
+      {
+        "scope": {"building_id": 12, "level_id": 3, "zone_id": null},
+        "targets": [{"flat_id": 101}, {"flat_id": 102}],
+        "meta": {"note": "pre-handover checklist"}
+      }
+    """
+    schedule = models.ForeignKey('Schedule', on_delete=models.CASCADE, related_name='mappings')
+    mapping  = models.JSONField(default=dict, blank=True)
+
+    created_by = models.IntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['schedule']),
+        ]
+
+    def __str__(self):
+        return f"ScheduleMapping: schedule={self.schedule_id}"
+
+
+
+
+
+
+
+

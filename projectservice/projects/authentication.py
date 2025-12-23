@@ -1,5 +1,44 @@
 from rest_framework_simplejwt.authentication import JWTAuthentication
 
+
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from rest_framework import authentication, exceptions
+
+User = get_user_model()
+
+
+class InternalServiceAuth(authentication.BaseAuthentication):
+    """
+    Microservices ke beech ka internal auth.
+    Checklist / Users / etc. jaise services
+    `X-Internal-Service-Token` header bhejenge.
+    """
+
+    def authenticate(self, request):
+        # Header se token lo
+        incoming = request.META.get("HTTP_X_INTERNAL_SERVICE_TOKEN")
+        expected = getattr(settings, "INTERNAL_SERVICE_TOKEN", "")
+
+        # Agar header hi nahi hai / setting nahi hai -> skip, next auth class chalegi (JWT)
+        if not incoming or not expected:
+            return None
+
+        # Header hai but galat -> 401
+        if incoming != expected:
+            raise exceptions.AuthenticationFailed("Invalid internal service token")
+
+        # Ek dummy user de do is request ke liye
+        user, _ = User.objects.get_or_create(
+            username="internal-projectservice",
+            defaults={"is_active": True},
+        )
+        return (user, None)
+
+
+
+
 class JWTProxyUser:
     def __init__(self, user_id=None, username="", email="", phone_number="", has_access=False, is_client=False,
                  user_access_id=None, project_id=None, building_id=None, zone_id=None, flat_id=None, roles=None):

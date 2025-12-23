@@ -28,7 +28,10 @@ DEBUG = True
 ALLOWED_HOSTS = ['konstruct.world',"*","192.168.29.171","192.168.29.63",'192.168.29.239', " 192.168.29.239","192.168.1.28","101.53.133.132", "localhost", "127.0.0.1","192.168.23.214","192.168.1.28",'192.168.1.11','192.168.78.214','192.168.78.48']
 
 
-
+CSRF_TRUSTED_ORIGINS = [
+    "https://konstruct.world",
+    "https://www.konstruct.world",  # if you also use www
+]
 # Application definition
 
 INSTALLED_APPS = [
@@ -57,6 +60,7 @@ MIDDLEWARE = [
 
 REST_FRAMEWORK = {
     'DEFAULT_AUTHENTICATION_CLASSES': [
+        'projects.authentication.InternalServiceAuth',
         'projects.authentication.JWTRemoteAuth', 
     ],
 }
@@ -88,7 +92,7 @@ environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
 
 SECRET_KEY = env('SECRET_KEY')
 
-
+INTERNAL_SERVICE_TOKEN = env("INTERNAL_SERVICE_TOKEN", default="")
 
 
 ROOT_URLCONF = 'projectservice.urls'
@@ -117,6 +121,22 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
+"""
+
+DATABASES = {
+    'default': {
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': 'project_db',
+        'USER': 'project_db_user',
+        'PASSWORD': 'Project@123',
+        'HOST': 'localhost',
+        'PORT': '5432',
+    }
+}
+
+"""
+
+
 DATABASES = {
     'default': {
         'ENGINE': 'django.db.backends.sqlite3',
@@ -124,6 +144,20 @@ DATABASES = {
     }
 }
 
+CSRF_TRUSTED_ORIGINS = [
+    "https://konstruct.world",
+    "https://www.konstruct.world",  # if you also use www
+]
+#DATABASES = {
+#    'default': {
+#        'ENGINE': 'django.db.backends.postgresql',
+#        'NAME': 'project_service_db',
+#        'USER': 'project_db',
+#        'PASSWORD': 'vasi_2002',
+#        'HOST': 'localhost',
+#        'PORT': '5432',
+#    }
+#}
 
 # CORS_ALLOWED_ORIGINS = [
 #     # "http://localhost:3000",    

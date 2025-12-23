@@ -14,7 +14,7 @@ from .views import (
     CategoriesByProjectView,FLatssbyProjectId,BuildingToFlatsByProject,TransferRuleViewSet,
     LevelsWithFlatsByBuilding,ProjectsByOrganizationView,CategorySimpleViewSet,ProjectsByIdsAPIView,ProjectsByOwnershipParamView,
     OrgProjectUserSummaryAPIView,UnitListAPIView,
-AllPurposeListCreateAPIView,
+AllPurposeListCreateAPIView,StageInfoAPIView,
     ClientPurposeCreateAPIView,
     ClientPurposeListAPIView,
     ClientPurposeSoftDeleteAPIView,
@@ -24,8 +24,18 @@ AllPurposeListCreateAPIView,
     CategoryLevel4SimpleViewSet,
     CategoryLevel5SimpleViewSet,
     CategoryLevel6SimpleViewSet,
-    CategoryTreeByProjectAPIView
+ActivateProjectPurposeView,NextStageAPIView,
+    CategoryTreeByProjectAPIView,ProjectNestedAPIView
 )
+
+from .views import (
+    SchedulingSetupAPIView,
+    SchedulingCreateAPIView,
+    SchedulingListAPIView,
+    SchedulingMyListAPIView,
+)
+
+
 
 router = DefaultRouter()
 router.register(r'projects', ProjectViewSet)                     # No basename needed (has queryset)
@@ -60,8 +70,13 @@ router.register(r'categories-simple', CategorySimpleViewSet, basename='categorie
 
 
 urlpatterns = [
-    path('by-ids/', ProjectsByIdsAPIView.as_view(), name='projects-by-ids'),
+    path("v2/scheduling/setup/", SchedulingSetupAPIView.as_view(), name="scheduling-setup"),
+    path("v2/scheduling/",        SchedulingCreateAPIView.as_view(), name="scheduling-create"),
+    path("v2/scheduling/list/",   SchedulingListAPIView.as_view(),  name="scheduling-list"),
+    path("v2/scheduling/my/",     SchedulingMyListAPIView.as_view(),name="scheduling-my-list"),
 
+    path('by-ids/', ProjectsByIdsAPIView.as_view(), name='projects-by-ids'),
+    path('stages/<int:stage_id>/next/', NextStageAPIView.as_view(), name='next-stage'),
     path('category-tree-by-project/', CategoryTreeByProjectAPIView.as_view()),
     path('phases/by-project/<int:project_id>/', PhaseListByProject.as_view(), name='phases-by-project'),
     path('purpose/get-purpose-details-by-project-id/<int:project_id>/', PurposeListByProject.as_view(), name='purpose-by-project'),
@@ -71,6 +86,7 @@ urlpatterns = [
     path('phases/by_project/<int:project_id>/', PhaseListByProject.as_view(), name='phase-list-by-project'),
     path('stages/by_phase/<int:phase_id>/', StageListByPhase.as_view(), name='stage-list-by-phase'),
     path('buildings/by_project/<int:project_id>/', BuildingListByProject.as_view(), name='building-list-by-project'),
+    path('stages/<int:stage_id>/info/', StageInfoAPIView.as_view()),
     path('levels/by_building/<int:building_id>/', LevelListByBuilding.as_view(), name='level-list-by-building'),
     path('zones/by_building/<int:building_id>/', ZoneListByBuilding.as_view(), name='zone-list-by-building'),
     path('zones/by_level/<int:level_id>/', ZoneListByLevel.as_view(), name='zone-list-by-level'),
@@ -92,7 +108,7 @@ urlpatterns = [
     path('units-by-id/', UnitListAPIView.as_view(), name='unit-list-api'),
 
     path('all-purposes/', AllPurposeListCreateAPIView.as_view(), name='all-purpose-list-create'),
-
+    path("projects/<int:project_id>/activate-purpose/", ActivateProjectPurposeView.as_view(), name="activate-project-purpose"),
     # Assign a purpose to a client (POST)
     path('client-purpose/', ClientPurposeCreateAPIView.as_view(), name='client-purpose-create'),
 
@@ -101,6 +117,8 @@ urlpatterns = [
 
     # Soft delete a client-purpose mapping (PATCH recommended)
     path('client-purpose/<int:pk>/soft-delete/', ClientPurposeSoftDeleteAPIView.as_view(), name='client-purpose-soft-delete'),
+
+    path('projects/<int:project_id>/nested/', ProjectNestedAPIView.as_view(), name='project-nested-detail'),
 
 ]
 urlpatterns += router.urls

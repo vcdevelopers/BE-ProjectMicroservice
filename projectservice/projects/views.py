@@ -28,11 +28,645 @@ from .serializers import (
     CategoryLevel5SimpleSerializer, CategoryLevel6SimpleSerializer
 
 )
+# Base URLs for internal microservice calls
+USER_SERVICE_INTERNAL_BASE = "https://konstruct.world/users"
+CHECKLIST_SERVICE_INTERNAL_BASE = "https://konstruct.world/checklists"
+ORG_SERVICE_INTERNAL_BASE = "https://konstruct.world/organizations"
 
 
 USER_SERVICE_URL = "https://konstruct.world/users/"  # To fetch users if needed
 
-# --- Create and List AllPurpose (Superadmin only can list all) ---rializer.save(created_by=self.request.user.id)
+# projects/views.py
+from collections import defaultdict
+import requests
+
+from django.db import transaction
+from django.db.models import Prefetch, Q
+from django.shortcuts import get_object_or_404
+
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status, permissions
+
+from .models import (
+    Project, Purpose, Phase, Stage,
+    Building, Level, Zone, Subzone, Flat,
+    Schedule, SchedulePerson, ScheduleMapping
+)
+from .serializers import (
+    ScheduleBulkCreateSerializer,
+    ScheduleDetailSerializer,
+)
+
+USERS_BY_PROJECT_URL = "https://konstruct.world/users/v2/users/by-project/"
+
+
+# ---------------------------
+# Helper builders
+# ---------------------------
+def build_purpose_phase_stage_tree(project_id: int):
+    phases_qs = (
+        Phase.objects.filter(project_id=project_id, is_active=True)
+        .prefetch_related(
+            Prefetch("stages", queryset=Stage.objects.filter(is_active=True).order_by("sequence", "id"))
+        )
+        .order_by("sequence", "id")
+    )
+
+    purposes = (
+        Purpose.objects
+        .filter(project_id=project_id, is_active=True)
+        .select_related("name__purpose")   # Purpose.name -> ClientPurpose -> AllPurpose
+        .prefetch_related(Prefetch("phases", queryset=phases_qs))
+        .order_by("id")
+    )
+
+    out = []
+    for p in purposes:
+        label = getattr(getattr(p.name, "purpose", None), "name", str(p.name_id))
+        p_item = {
+            "id": p.id,
+            "label": label,
+            "is_current": p.is_current,
+            "phases": []
+        }
+        for ph in p.phases.all():
+            p_item["phases"].append({
+                "id": ph.id,
+                "name": ph.name,
+                "sequence": ph.sequence,
+                "stages": [
+                    {"id": st.id, "name": st.name, "sequence": st.sequence}
+                    for st in ph.stages.all()
+                ]
+            })
+        out.append(p_item)
+    return out
+
+
+def build_structure_tree(project_id: int):
+    """
+    buildings -> levels -> zones -> subzones -> flats
+    Flats are placed under the deepest container they belong to.
+    """
+    buildings = list(Building.objects.filter(project_id=project_id).order_by("id"))
+    levels    = list(Level.objects.filter(building__project_id=project_id).order_by("id"))
+    zones     = list(Zone.objects.filter(building__project_id=project_id).order_by("id"))
+    subzones  = list(Subzone.objects.filter(zone__building__project_id=project_id).order_by("id"))
+    flats     = list(Flat.objects.filter(project_id=project_id).order_by("id"))
+
+    levels_by_building = defaultdict(list)
+    for lv in levels:
+        levels_by_building[lv.building_id].append(lv)
+
+    zones_by_level = defaultdict(list)
+    for z in zones:
+        zones_by_level[z.level_id].append(z)
+
+    subzones_by_zone = defaultdict(list)
+    for sz in subzones:
+        subzones_by_zone[sz.zone_id].append(sz)
+
+    flats_by_subzone = defaultdict(list)
+    flats_by_zone_no_sub = defaultdict(list)
+    flats_level_orphans = defaultdict(list)  # level_id -> flats without zone
+
+    for f in flats:
+        f_item = {"id": f.id, "number": f.number, "status": f.status, "flattype_id": f.flattype_id}
+        if f.subzone_id:
+            flats_by_subzone[f.subzone_id].append(f_item)
+        elif f.zone_id:
+            flats_by_zone_no_sub[f.zone_id].append(f_item)
+        else:
+            flats_level_orphans[f.level_id].append(f_item)
+
+    out_buildings = []
+    for b in buildings:
+        b_item = {"id": b.id, "name": b.name, "levels": []}
+        for lv in levels_by_building.get(b.id, []):
+            lv_item = {
+                "id": lv.id,
+                "name": lv.name,
+                "zones": [],
+                "level_orphan_flats": flats_level_orphans.get(lv.id, []),
+            }
+            for z in zones_by_level.get(lv.id, []):
+                z_item = {
+                    "id": z.id,
+                    "name": z.name,
+                    "subzones": [],
+                    "flats": flats_by_zone_no_sub.get(z.id, []),
+                }
+                for sz in subzones_by_zone.get(z.id, []):
+                    z_item["subzones"].append({
+                        "id": sz.id,
+                        "name": sz.name,
+                        "flats": flats_by_subzone.get(sz.id, []),
+                    })
+                lv_item["zones"].append(z_item)
+            b_item["levels"].append(lv_item)
+        out_buildings.append(b_item)
+
+    return {"buildings": out_buildings}
+
+
+def fetch_users_for_project(request, project_id: int):
+    """
+    Calls users service; passes Authorization header through.
+    Accepts either {"users":[...]} or a plain list.
+    """
+    headers = {}
+    auth = request.META.get("HTTP_AUTHORIZATION")
+    if auth:
+        headers["Authorization"] = auth
+    try:
+        r = requests.get(
+            USERS_BY_PROJECT_URL,
+            params={"project_id": project_id},
+            headers=headers,
+            timeout=8,
+        )
+        r.raise_for_status()
+        data = r.json()
+        return data.get("users") if isinstance(data, dict) else data
+    except Exception as e:
+        return {"error": str(e), "users": []}
+
+
+USERS_BY_PROJECT_URL = "https://konstruct.world/users/v2/users/by-project/"
+
+
+# ---------------------------
+# Helper builders
+# ---------------------------
+def build_purpose_phase_stage_tree(project_id: int):
+    """
+    Build purposes -> phases -> stages tree for a project.
+    """
+    phases_qs = (
+        Phase.objects.filter(project_id=project_id, is_active=True)
+        .prefetch_related(
+            Prefetch(
+                "stages",
+                queryset=Stage.objects.filter(is_active=True).order_by("sequence", "id")
+            )
+        )
+        .order_by("sequence", "id")
+    )
+
+    purposes = (
+        Purpose.objects
+        .filter(project_id=project_id, is_active=True)
+        .select_related("name__purpose")  # ClientPurpose -> AllPurpose
+        .prefetch_related(Prefetch("phases", queryset=phases_qs))
+        .order_by("id")
+    )
+
+    out = []
+    for p in purposes:
+        # Purpose.name -> ClientPurpose; .purpose -> AllPurpose
+        label = getattr(getattr(p.name, "purpose", None), "name", str(p.name_id))
+        p_item = {
+            "id": p.id,
+            "label": label,
+            "is_current": p.is_current,
+            "phases": []
+        }
+        for ph in p.phases.all():
+            p_item["phases"].append({
+                "id": ph.id,
+                "name": ph.name,
+                "sequence": ph.sequence,
+                "stages": [
+                    {"id": st.id, "name": st.name, "sequence": st.sequence}
+                    for st in ph.stages.all()
+                ],
+            })
+        out.append(p_item)
+    return out
+
+
+def build_structure_tree(project_id: int):
+    """
+    buildings -> levels -> zones -> subzones -> flats
+    Flats are placed under the deepest container they belong to.
+    """
+    buildings = list(Building.objects.filter(project_id=project_id).order_by("id"))
+    levels    = list(Level.objects.filter(building__project_id=project_id).order_by("id"))
+    zones     = list(Zone.objects.filter(building__project_id=project_id).order_by("id"))
+    subzones  = list(Subzone.objects.filter(zone__building__project_id=project_id).order_by("id"))
+    flats     = list(Flat.objects.filter(project_id=project_id).order_by("id"))
+
+    levels_by_building = defaultdict(list)
+    for lv in levels:
+        levels_by_building[lv.building_id].append(lv)
+
+    zones_by_level = defaultdict(list)
+    for z in zones:
+        zones_by_level[z.level_id].append(z)
+
+    subzones_by_zone = defaultdict(list)
+    for sz in subzones:
+        subzones_by_zone[sz.zone_id].append(sz)
+
+    flats_by_subzone = defaultdict(list)
+    flats_by_zone_no_sub = defaultdict(list)
+    flats_level_orphans = defaultdict(list)  # level_id -> flats without zone
+
+    for f in flats:
+        f_item = {"id": f.id, "number": f.number, "status": f.status, "flattype_id": f.flattype_id}
+        if f.subzone_id:
+            flats_by_subzone[f.subzone_id].append(f_item)
+        elif f.zone_id:
+            flats_by_zone_no_sub[f.zone_id].append(f_item)
+        else:
+            flats_level_orphans[f.level_id].append(f_item)
+
+    out_buildings = []
+    for b in buildings:
+        b_item = {"id": b.id, "name": b.name, "levels": []}
+        for lv in levels_by_building.get(b.id, []):
+            lv_item = {
+                "id": lv.id,
+                "name": lv.name,
+                "zones": [],
+                "level_orphan_flats": flats_level_orphans.get(lv.id, []),
+            }
+            for z in zones_by_level.get(lv.id, []):
+                z_item = {
+                    "id": z.id,
+                    "name": z.name,
+                    "subzones": [],
+                    "flats": flats_by_zone_no_sub.get(z.id, []),
+                }
+                for sz in subzones_by_zone.get(z.id, []):
+                    z_item["subzones"].append({
+                        "id": sz.id,
+                        "name": sz.name,
+                        "flats": flats_by_subzone.get(sz.id, []),
+                    })
+                lv_item["zones"].append(z_item)
+            b_item["levels"].append(lv_item)
+        out_buildings.append(b_item)
+
+    return {"buildings": out_buildings}
+
+
+def fetch_users_for_project(request, project_id: int):
+    """
+    Calls users service; passes Authorization header through.
+    Accepts either {"users":[...]} or a plain list.
+    """
+    headers = {}
+    auth = request.META.get("HTTP_AUTHORIZATION")
+    if auth:
+        headers["Authorization"] = auth
+    try:
+        r = requests.get(
+            USERS_BY_PROJECT_URL,
+            params={"project_id": project_id},
+            headers=headers,
+            timeout=8,
+        )
+        r.raise_for_status()
+        data = r.json()
+        return data.get("users") if isinstance(data, dict) else data
+    except Exception as e:
+        return {"error": str(e), "users": []}
+
+
+# ---------------------------
+# APIs
+# ---------------------------
+class SchedulingSetupAPIView(APIView):
+    """
+    GET /api/v2/scheduling/setup/?project_id=<id>
+    Returns purposes->phases->stages, structure tree, and users for that project.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        project_id = request.query_params.get("project_id")
+        if not project_id:
+            return Response({"detail": "project_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        project = get_object_or_404(Project, pk=project_id)
+
+        purposes_tree = build_purpose_phase_stage_tree(project.id)
+        structure_tree = build_structure_tree(project.id)
+        users_list = fetch_users_for_project(request, project.id)
+
+        return Response({
+            "project": {"id": project.id, "name": project.name},
+            "purposes": purposes_tree,
+            "structure": structure_tree,
+            "users": users_list
+        }, status=status.HTTP_200_OK)
+
+
+class SchedulingCreateAPIView(APIView):
+    """
+    POST /api/v2/scheduling/
+    Body:
+      { "schedule": {...} }  OR  { "schedules": [{...}, {...}] }
+    Creates Schedule + SchedulePerson + ScheduleMapping atomically.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        ser = ScheduleBulkCreateSerializer(data=request.data)
+        ser.is_valid(raise_exception=True)
+        items = ser.validated_data["schedules"]
+
+        created = []
+        with transaction.atomic():
+            for item in items:
+                # Resolve FK chain
+                project = get_object_or_404(Project, pk=item["project_id"])
+                purpose = get_object_or_404(Purpose, pk=item["purpose_id"], project=project)
+                phase   = get_object_or_404(Phase,   pk=item["phase_id"],   project=project, purpose=purpose)
+                stage   = get_object_or_404(Stage,   pk=item["stage_id"],   project=project, purpose=purpose, phase=phase)
+
+                sched = Schedule(
+                    project=project,
+                    purpose=purpose,
+                    phase=phase,
+                    stage=stage,
+                    start_date=item["start_date"],
+                    end_date=item["end_date"],
+                    remind_before_days=item.get("remind_before_days", 0),
+                    is_active=item.get("is_active", True),
+                    status=item.get("status", "PENDING"),
+                    rejected_by_id=item.get("rejected_by_id"),
+                    created_by=getattr(request.user, "id", None),
+                )
+                sched.full_clean()
+                sched.save()
+
+                # Assignees
+                assignees_ids = list({int(u) for u in item.get("assignees", [])})
+                if assignees_ids:
+                    SchedulePerson.objects.bulk_create(
+                        [SchedulePerson(schedule=sched, user_id=uid) for uid in assignees_ids],
+                        ignore_conflicts=True
+                    )
+
+                # Mappings
+                maps = [m for m in item.get("mappings", []) if isinstance(m, dict)]
+                if maps:
+                    ScheduleMapping.objects.bulk_create(
+                        [
+                            ScheduleMapping(
+                                schedule=sched, mapping=m, created_by=getattr(request.user, "id", None)
+                            ) for m in maps
+                        ]
+                    )
+
+                created.append({
+                    "schedule_id": sched.id,
+                    "assignees_count": len(assignees_ids),
+                    "mappings_count": len(maps),
+                })
+
+        return Response({"created": created, "count": len(created)}, status=status.HTTP_201_CREATED)
+
+
+class SchedulingListAPIView(APIView):
+    """
+    GET /api/v2/scheduling/list/?project_id=<id>&status=PENDING&active=1&from=YYYY-MM-DD&to=YYYY-MM-DD&limit=100&offset=0
+    Lists all schedules in a project (no special restrictions).
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        project_id = request.query_params.get("project_id")
+        if not project_id:
+            return Response({"detail": "project_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        qs = Schedule.objects.filter(project_id=project_id)
+
+        # status filter
+        status_val = request.query_params.get("status")
+        if status_val:
+            qs = qs.filter(status=status_val.upper())
+
+        # active filter
+        active = request.query_params.get("active")
+        if active in ("0", "1", "true", "false", "True", "False"):
+            qs = qs.filter(is_active=active in ("1", "true", "True"))
+
+        # date overlap filter
+        date_from = request.query_params.get("from")
+        date_to   = request.query_params.get("to")
+        if date_from and date_to:
+            qs = qs.filter(start_date__lte=date_to, end_date__gte=date_from)
+        elif date_from:
+            qs = qs.filter(end_date__gte=date_from)
+        elif date_to:
+            qs = qs.filter(start_date__lte=date_to)
+
+        qs = qs.select_related("purpose", "phase", "stage").prefetch_related("assignees", "mappings")
+        qs = qs.order_by("-start_date", "-id")
+
+        try:
+            limit = int(request.query_params.get("limit", 100))
+            offset = int(request.query_params.get("offset", 0))
+        except ValueError:
+            return Response({"detail": "limit/offset must be integers."}, status=status.HTTP_400_BAD_REQUEST)
+
+        total = qs.count()
+        data = ScheduleDetailSerializer(
+            qs[offset:offset+limit], many=True, context={"request": request}
+        ).data
+
+        return Response({
+            "project_id": int(project_id),
+            "total": total, "limit": limit, "offset": offset,
+            "schedules": data
+        }, status=status.HTTP_200_OK)
+
+
+class SchedulingMyListAPIView(APIView):
+    """
+    GET /api/v2/scheduling/my/?project_id=<id>&status=PENDING&active=1&from=YYYY-MM-DD&to=YYYY-MM-DD&limit=100&offset=0
+    Lists schedules for the current user: created_by==me OR I'm assigned.
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user_id = getattr(request.user, "id", None)
+        if not user_id:
+            return Response({"detail": "Unauthorized"}, status=status.HTTP_401_UNAUTHORIZED)
+
+        project_id = request.query_params.get("project_id")
+        if not project_id:
+            return Response({"detail": "project_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        qs = Schedule.objects.filter(project_id=project_id).filter(
+            Q(created_by=user_id) | Q(assignees__user_id=user_id)
+        ).distinct()
+
+        status_val = request.query_params.get("status")
+        if status_val:
+            qs = qs.filter(status=status_val.upper())
+
+        active = request.query_params.get("active")
+        if active in ("0", "1", "true", "false", "True", "False"):
+            qs = qs.filter(is_active=active in ("1", "true", "True"))
+
+        date_from = request.query_params.get("from")
+        date_to   = request.query_params.get("to")
+        if date_from and date_to:
+            qs = qs.filter(start_date__lte=date_to, end_date__gte=date_from)
+        elif date_from:
+            qs = qs.filter(end_date__gte=date_from)
+        elif date_to:
+            qs = qs.filter(start_date__lte=date_to)
+
+        qs = qs.select_related("purpose", "phase", "stage").prefetch_related("assignees", "mappings")
+        qs = qs.order_by("-start_date", "-id")
+
+        try:
+            limit = int(request.query_params.get("limit", 100))
+            offset = int(request.query_params.get("offset", 0))
+        except ValueError:
+            return Response({"detail": "limit/offset must be integers."}, status=status.HTTP_400_BAD_REQUEST)
+
+        total = qs.count()
+        data = ScheduleDetailSerializer(
+            qs[offset:offset+limit], many=True, context={"request": request}
+        ).data
+
+        return Response({
+            "project_id": int(project_id),
+            "user_id": user_id,
+            "total": total, "limit": limit, "offset": offset,
+            "schedules": data
+        }, status=status.HTTP_200_OK)
+
+
+
+
+class NextStageAPIView(APIView):
+    def get(self, request, stage_id):
+        try:
+            current_stage = Stage.objects.get(id=stage_id)
+        except Stage.DoesNotExist:
+            return Response({"detail": "Stage not found"}, status=status.HTTP_404_NOT_FOUND)
+
+        # Find next stage in same phase with higher sequence
+        next_stage = Stage.objects.filter(
+            phase=current_stage.phase,
+            sequence__gt=current_stage.sequence,
+            is_active=True
+        ).order_by('sequence').first()
+
+        if next_stage:
+            return Response({
+                "next_stage_id": next_stage.id,
+                "phase_id": current_stage.phase.id,
+                "message": "Next stage in current phase"
+            })
+
+        # No next stage in current phase, find next phase with higher sequence
+        current_phase = current_stage.phase
+        next_phase = Phase.objects.filter(
+            project=current_phase.project,
+            purpose=current_phase.purpose,
+            sequence__gt=current_phase.sequence,
+            is_active=True
+        ).order_by('sequence').first()
+
+        if next_phase:
+            # Find lowest sequence stage in next phase
+            lowest_stage = Stage.objects.filter(
+                phase=next_phase,
+                is_active=True
+            ).order_by('sequence').first()
+
+            if lowest_stage:
+                return Response({
+                    "next_stage_id": lowest_stage.id,
+                    "phase_id": next_phase.id,
+                    "message": "First stage in next phase"
+                })
+            else:
+                return Response({
+                    "detail": "No stages found in next phase",
+                    "workflow_completed": False
+                }, status=status.HTTP_200_OK)
+
+        # No next phase -> workflow completed
+        return Response({
+            "workflow_completed": True,
+            "message": "Workflow fully completed"
+        })
+
+class StageInfoAPIView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, stage_id):
+        try:
+            stage = Stage.objects.select_related('phase', 'purpose', 'project').get(id=stage_id)
+        except Stage.DoesNotExist:
+            return Response({'detail': 'Stage not found'}, status=status.HTTP_404_NOT_FOUND)
+
+        # If stage.purpose.name is a FK to ClientPurpose, use .name or str() as appropriate
+        # Adjust as per your actual field names
+        data = {
+            "stage_id": stage.id,
+            "stage_name": stage.name,
+            "stage_sequence": stage.sequence,
+            "phase_id": stage.phase.id if stage.phase else None,
+            "phase_name": stage.phase.name if stage.phase else None,
+            "purpose_id": stage.purpose.id if stage.purpose else None,
+            "purpose_name":  stage.purpose.name.purpose.name if stage.purpose and stage.purpose.name and stage.purpose.name.purpose else None,
+            "project_id": stage.project.id if stage.project else None,
+            "project_name": stage.project.name if stage.project else None,
+        }
+        return Response(data, status=200)
+
+class ActivateProjectPurposeView(APIView):
+    permission_classes = [permissions.IsAuthenticated]  # Use your admin permission
+
+    def post(self, request, project_id):
+        purpose_id = request.data.get("purpose_id")
+        if not purpose_id:
+            return Response({"error": "purpose_id required"}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            purpose = Purpose.objects.get(pk=purpose_id, project_id=project_id)
+        except Purpose.DoesNotExist:
+            return Response({"error": "Purpose not found for this project"}, status=status.HTTP_404_NOT_FOUND)
+        Purpose.objects.filter(project_id=project_id).update(is_current=False)
+        purpose.is_current = True
+        purpose.save()
+        return Response({"success": True, "activated_purpose_id": purpose_id})
+
+    def get(self, request, project_id):
+        current_purposes = Purpose.objects.filter(project_id=project_id, is_current=True)
+        count = current_purposes.count()
+        if count == 0:
+            return Response({"detail": "No active purpose found for this project."}, status=status.HTTP_404_NOT_FOUND)
+        elif count > 1:
+            return Response({"detail": "Data integrity error: More than one active purpose found for this project!"}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        # Exactly one active purpose
+        serializer = PurposeSerializer(current_purposes.first())
+        return Response(serializer.data)
+
+
+
+
+from .serializers import ProjectDeepCustomSerializer
+
+class ProjectNestedAPIView(APIView):
+    def get(self, request, project_id):
+        try:
+            project = Project.objects.get(pk=project_id)
+        except Project.DoesNotExist:
+            return Response({'detail': 'Project not found.'}, status=status.HTTP_404_NOT_FOUND)
+        serializer = ProjectDeepCustomSerializer(project)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
 
 
 class AllPurposeListCreateAPIView(generics.ListCreateAPIView):
@@ -243,19 +877,58 @@ class BulkLevelZonesSubzonesCreateAPIView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     
 
+
+
+from django.db import transaction
+from rest_framework import viewsets, permissions, status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+from .models import Project
+from .serializers import ProjectSerializer
+
+
+from django.db import transaction
+from rest_framework import viewsets, permissions, status
+from rest_framework.decorators import action
+from rest_framework.response import Response
+
+from .models import Project
+from .serializers import ProjectSerializer
+"""
+
 class ProjectViewSet(viewsets.ModelViewSet):
     queryset = Project.objects.all()
     serializer_class = ProjectSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    # ----------------------------
+    # Helpers
+    # ----------------------------
+    MAKER_FLAG_CANDIDATES = ("maker_to_chechker", "maker_to_checker", "Maker_to_checker")
+
+    def _maker_attr(self, project: Project):
+        for name in self.MAKER_FLAG_CANDIDATES:
+            if hasattr(project, name):
+                return name
+        return None
+
+    def _maker_value(self, project: Project):
+        attr = self._maker_attr(project)
+        return getattr(project, attr) if attr else None
+
+    # ----------------------------
+    # Standard create + serializer context
+    # ----------------------------
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         if not serializer.is_valid():
+            # Keep your debug print if you like
             print("Validation Errors:", serializer.errors)
-            return Response(serializer.errors, status=400)
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         self.perform_create(serializer)
-        return Response(serializer.data, status=201)
-
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
 
     def get_serializer_context(self):
         context = super().get_serializer_context()
@@ -266,7 +939,553 @@ class ProjectViewSet(viewsets.ModelViewSet):
         context['auth_token'] = token
         return context
 
+    # ----------------------------
+    # Convenience: read current flags
+    # ----------------------------
+    @action(detail=True, methods=['get'], url_path='flags')
+    def flags(self, request, pk=None):
+        project = self.get_object()
+        maker_val = self._maker_value(project)
+        payload = {
+            "id": project.id,
+            "skip_supervisory": getattr(project, "skip_supervisory", None),
+            "checklist_repoetory": getattr(project, "checklist_repoetory", None),
+            # expose both keys for client compatibility; both show the same value
+            "maker_to_checker": maker_val,
+            "maker_to_chechker": maker_val,
+        }
+        return Response(payload, status=status.HTTP_200_OK)
 
+    # ----------------------------
+    # Enable both main flags (not touching maker flag)
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-all-flags')
+    @transaction.atomic
+    def enable_all_flags(self, request, pk=None):
+        project = self.get_object()
+        updated_fields = []
+
+        if hasattr(project, "skip_supervisory") and not project.skip_supervisory:
+            project.skip_supervisory = True
+            updated_fields.append('skip_supervisory')
+
+        if hasattr(project, "checklist_repoetory") and not project.checklist_repoetory:
+            project.checklist_repoetory = True
+            updated_fields.append('checklist_repoetory')
+
+        if updated_fields:
+            project.save(update_fields=updated_fields)
+
+        return Response(
+            {
+                "id": project.id,
+                "skip_supervisory": getattr(project, "skip_supervisory", None),
+                "checklist_repoetory": getattr(project, "checklist_repoetory", None),
+                "updated_fields": updated_fields,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=['post'], url_path='disable-all-flags')
+    @transaction.atomic
+    def disable_all_flags(self, request, pk=None):
+        project = self.get_object()
+        updated_fields = []
+
+        if hasattr(project, "skip_supervisory") and project.skip_supervisory:
+            project.skip_supervisory = False
+            updated_fields.append('skip_supervisory')
+
+        if hasattr(project, "checklist_repoetory") and project.checklist_repoetory:
+            project.checklist_repoetory = False
+            updated_fields.append('checklist_repoetory')
+
+        if updated_fields:
+            project.save(update_fields=updated_fields)
+
+        return Response(
+            {
+                "id": project.id,
+                "skip_supervisory": getattr(project, "skip_supervisory", None),
+                "checklist_repoetory": getattr(project, "checklist_repoetory", None),
+                "updated_fields": updated_fields,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    # ----------------------------
+    # Skip Supervisory toggles
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-skip-supervisory')
+    def enable_skip_supervisory(self, request, pk=None):
+        project = self.get_object()
+        if not getattr(project, "skip_supervisory", False):
+            project.skip_supervisory = True
+            project.save(update_fields=['skip_supervisory'])
+        return Response({"id": project.id, "skip_supervisory": project.skip_supervisory}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='disable-skip-supervisory')
+    def disable_skip_supervisory(self, request, pk=None):
+        project = self.get_object()
+        if getattr(project, "skip_supervisory", False):
+            project.skip_supervisory = False
+            project.save(update_fields=['skip_supervisory'])
+        return Response({"id": project.id, "skip_supervisory": project.skip_supervisory}, status=status.HTTP_200_OK)
+
+    # ----------------------------
+    # Checklist Repoetory toggles
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-checklist-repoetory')
+    def enable_checklist_repoetory(self, request, pk=None):
+        project = self.get_object()
+        if not getattr(project, "checklist_repoetory", False):
+            project.checklist_repoetory = True
+            project.save(update_fields=['checklist_repoetory'])
+        return Response({"id": project.id, "checklist_repoetory": project.checklist_repoetory}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='disable-checklist-repoetory')
+    def disable_checklist_repoetory(self, request, pk=None):
+        project = self.get_object()
+        if getattr(project, "checklist_repoetory", False):
+            project.checklist_repoetory = False
+            project.save(update_fields=['checklist_repoetory'])
+        return Response({"id": project.id, "checklist_repoetory": project.checklist_repoetory}, status=status.HTTP_200_OK)
+
+    # ----------------------------
+    # Maker → Checker toggles (robust to field name)
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-maker-to-checker')
+    def enable_maker_to_checker(self, request, pk=None):
+        project = self.get_object()
+        attr = self._maker_attr(project)
+        if not attr:
+            return Response({"detail": "Maker-to-checker flag not present on Project."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not getattr(project, attr):
+            setattr(project, attr, True)
+            project.save(update_fields=[attr])
+        return Response({"id": project.id, "maker_to_checker": getattr(project, attr)}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='disable-maker-to-checker')
+    def disable_maker_to_checker(self, request, pk=None):
+        project = self.get_object()
+        attr = self._maker_attr(project)
+        if not attr:
+            return Response({"detail": "Maker-to-checker flag not present on Project."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if getattr(project, attr):
+            setattr(project, attr, False)
+            project.save(update_fields=[attr])
+        return Response({"id": project.id, "maker_to_checker": getattr(project, attr)}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='set-maker-to-checker')
+    def set_maker_to_checker(self, request, pk=None):
+        POST body can be:
+          {"value": true/false}  OR  {"maker_to_checker": true/false}  OR  {"maker_to_chechker": true/false}
+        Boolean or string-ish truthy ("1","true","yes","y").
+        project = self.get_object()
+        attr = self._maker_attr(project)
+        if not attr:
+            return Response({"detail": "Maker-to-checker flag not present on Project."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        raw = (request.data.get("value",
+               request.data.get("maker_to_checker",
+               request.data.get("maker_to_chechker"))))
+
+        if raw is None:
+            return Response({"detail": "Provide 'value' (bool) or 'maker_to_checker'/'maker_to_chechker'."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        value = raw if isinstance(raw, bool) else str(raw).strip().lower() in ("1", "true", "yes", "y")
+        if getattr(project, attr) != value:
+            setattr(project, attr, value)
+            project.save(update_fields=[attr])
+
+        return Response({"id": project.id, "maker_to_checker": getattr(project, attr)}, status=status.HTTP_200_OK)
+
+"""
+
+
+
+class ProjectViewSet(viewsets.ModelViewSet):
+    queryset = Project.objects.all()
+    serializer_class = ProjectSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
+    # ----------------------------
+    # Helpers
+    # ----------------------------
+    MAKER_FLAG_CANDIDATES = ("maker_to_chechker", "maker_to_checker", "Maker_to_checker")
+
+    def _maker_attr(self, project: Project):
+        """
+        Returns the actual attribute name present on the model
+        for the maker->checker flag (handles your 'chechker' typo).
+        """
+        for name in self.MAKER_FLAG_CANDIDATES:
+            if hasattr(project, name):
+                return name
+        return None
+
+    def _maker_value(self, project: Project):
+        attr = self._maker_attr(project)
+        return getattr(project, attr) if attr else None
+
+    # ----------------------------
+    # Standard create + serializer context
+    # ----------------------------
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        if not serializer.is_valid():
+            # Keep your debug print if you like
+            print("Validation Errors:", serializer.errors)
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+        self.perform_create(serializer)
+        headers = self.get_success_headers(serializer.data)
+        return Response(serializer.data, status=status.HTTP_201_CREATED, headers=headers)
+
+    def get_serializer_context(self):
+        context = super().get_serializer_context()
+        auth_header = self.request.headers.get('Authorization')
+        token = None
+        if auth_header and auth_header.startswith('Bearer '):
+            token = auth_header.split(' ')[1]
+        context['auth_token'] = token
+        return context
+
+    # ----------------------------
+    # Convenience: read current flags
+    # ----------------------------
+    @action(detail=True, methods=['get'], url_path='flags')
+    def flags(self, request, pk=None):
+        project = self.get_object()
+        maker_val = self._maker_value(project)
+        payload = {
+            "id": project.id,
+            "skip_supervisory": getattr(project, "skip_supervisory", None),
+            "checklist_repoetory": getattr(project, "checklist_repoetory", None),
+            # expose both keys for client compatibility; both show the same value
+            "maker_to_checker": maker_val,
+            "maker_to_chechker": maker_val,
+        }
+        return Response(payload, status=status.HTTP_200_OK)
+
+    # ----------------------------
+    # Enable both main flags (not touching maker flag)
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-all-flags')
+    @transaction.atomic
+    def enable_all_flags(self, request, pk=None):
+        project = self.get_object()
+        updated_fields = []
+
+        if hasattr(project, "skip_supervisory") and not project.skip_supervisory:
+            project.skip_supervisory = True
+            updated_fields.append('skip_supervisory')
+
+        if hasattr(project, "checklist_repoetory") and not project.checklist_repoetory:
+            project.checklist_repoetory = True
+            updated_fields.append('checklist_repoetory')
+
+        if updated_fields:
+            project.save(update_fields=updated_fields)
+
+        return Response(
+            {
+                "id": project.id,
+                "skip_supervisory": getattr(project, "skip_supervisory", None),
+                "checklist_repoetory": getattr(project, "checklist_repoetory", None),
+                "updated_fields": updated_fields,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    @action(detail=True, methods=['post'], url_path='disable-all-flags')
+    @transaction.atomic
+    def disable_all_flags(self, request, pk=None):
+        project = self.get_object()
+        updated_fields = []
+
+        if hasattr(project, "skip_supervisory") and project.skip_supervisory:
+            project.skip_supervisory = False
+            updated_fields.append('skip_supervisory')
+
+        if hasattr(project, "checklist_repoetory") and project.checklist_repoetory:
+            project.checklist_repoetory = False
+            updated_fields.append('checklist_repoetory')
+
+        if updated_fields:
+            project.save(update_fields=updated_fields)
+
+        return Response(
+            {
+                "id": project.id,
+                "skip_supervisory": getattr(project, "skip_supervisory", None),
+                "checklist_repoetory": getattr(project, "checklist_repoetory", None),
+                "updated_fields": updated_fields,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+    # ----------------------------
+    # Skip Supervisory toggles
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-skip-supervisory')
+    def enable_skip_supervisory(self, request, pk=None):
+        project = self.get_object()
+        if not getattr(project, "skip_supervisory", False):
+            project.skip_supervisory = True
+            project.save(update_fields=['skip_supervisory'])
+        return Response({"id": project.id, "skip_supervisory": project.skip_supervisory}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='disable-skip-supervisory')
+    def disable_skip_supervisory(self, request, pk=None):
+        project = self.get_object()
+        if getattr(project, "skip_supervisory", False):
+            project.skip_supervisory = False
+            project.save(update_fields=['skip_supervisory'])
+        return Response({"id": project.id, "skip_supervisory": project.skip_supervisory}, status=status.HTTP_200_OK)
+
+    # ----------------------------
+    # Checklist Repoetory toggles
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-checklist-repoetory')
+    def enable_checklist_repoetory(self, request, pk=None):
+        project = self.get_object()
+        if not getattr(project, "checklist_repoetory", False):
+            project.checklist_repoetory = True
+            project.save(update_fields=['checklist_repoetory'])
+        return Response({"id": project.id, "checklist_repoetory": project.checklist_repoetory}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='disable-checklist-repoetory')
+    def disable_checklist_repoetory(self, request, pk=None):
+        project = self.get_object()
+        if getattr(project, "checklist_repoetory", False):
+            project.checklist_repoetory = False
+            project.save(update_fields=['checklist_repoetory'])
+        return Response({"id": project.id, "checklist_repoetory": project.checklist_repoetory}, status=status.HTTP_200_OK)
+
+    # ----------------------------
+    # Maker → Checker toggles (robust to field name)
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='enable-maker-to-checker')
+    def enable_maker_to_checker(self, request, pk=None):
+        project = self.get_object()
+        attr = self._maker_attr(project)
+        if not attr:
+            return Response({"detail": "Maker-to-checker flag not present on Project."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if not getattr(project, attr):
+            setattr(project, attr, True)
+            project.save(update_fields=[attr])
+        return Response({"id": project.id, "maker_to_checker": getattr(project, attr)}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='disable-maker-to-checker')
+    def disable_maker_to_checker(self, request, pk=None):
+        project = self.get_object()
+        attr = self._maker_attr(project)
+        if not attr:
+            return Response({"detail": "Maker-to-checker flag not present on Project."},
+                            status=status.HTTP_400_BAD_REQUEST)
+        if getattr(project, attr):
+            setattr(project, attr, False)
+            project.save(update_fields=[attr])
+        return Response({"id": project.id, "maker_to_checker": getattr(project, attr)}, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='set-maker-to-checker')
+    def set_maker_to_checker(self, request, pk=None):
+        """
+        POST body can be:
+          {"value": true/false}  OR  {"maker_to_checker": true/false}  OR  {"maker_to_chechker": true/false}
+        Boolean or string-ish truthy ("1","true","yes","y").
+        """
+        project = self.get_object()
+        attr = self._maker_attr(project)
+        if not attr:
+            return Response({"detail": "Maker-to-checker flag not present on Project."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        raw = (request.data.get("value",
+               request.data.get("maker_to_checker",
+               request.data.get("maker_to_chechker"))))
+
+        if raw is None:
+            return Response({"detail": "Provide 'value' (bool) or 'maker_to_checker'/'maker_to_chechker'."},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        value = raw if isinstance(raw, bool) else str(raw).strip().lower() in ("1", "true", "yes", "y")
+        if getattr(project, attr) != value:
+            setattr(project, attr, value)
+            project.save(update_fields=[attr])
+
+        return Response({"id": project.id, "maker_to_checker": getattr(project, attr)}, status=status.HTTP_200_OK)
+
+    # ----------------------------
+    # Deep delete project across services
+    # ----------------------------
+    @action(detail=True, methods=['post'], url_path='deep-delete')
+    @transaction.atomic
+    def deep_delete(self, request, pk=None):
+        """
+        🔴 Deep delete a project across services.
+
+        POST /projects/<id>/deep-delete/
+
+        Optional body:
+        {
+          "delete_organization": true / false
+        }
+        """
+        project = self.get_object()
+        user = request.user
+
+        # Only staff / SUPERADMIN
+        if not getattr(user, "is_staff", False):
+            return Response(
+                {"detail": "Only SUPERADMIN can use deep-delete on projects."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        project_id = project.id
+        org_id = project.organization_id
+        delete_org = bool(request.data.get("delete_organization", False))
+
+        # Forward auth header
+        auth_header = request.headers.get("Authorization", "")
+        headers = {}
+        if auth_header:
+            headers["Authorization"] = auth_header
+
+        service_results = {}
+
+        # ---------- 1) User service ----------
+        user_url = f"{USER_SERVICE_INTERNAL_BASE}/internal/projects/{project_id}/deep-delete/"
+        try:
+            resp = requests.delete(user_url, headers=headers, timeout=15)
+            try:
+                body = resp.json()
+            except Exception:
+                body = resp.text
+
+            service_results["user_service"] = {
+                "url": user_url,
+                "status_code": resp.status_code,
+                "body": body,
+            }
+
+            if resp.status_code >= 400:
+                return Response(
+                    {
+                        "detail": "User service deep-delete failed.",
+                        "services": service_results,
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+        except Exception as e:
+            service_results["user_service"] = {
+                "url": user_url,
+                "error": str(e),
+            }
+            return Response(
+                {
+                    "detail": "Error calling User service deep-delete.",
+                    "services": service_results,
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        # ---------- 2) Checklist service ----------
+        checklist_url = f"{CHECKLIST_SERVICE_INTERNAL_BASE}/internal/projects/{project_id}/deep-delete/"
+        try:
+            resp = requests.delete(checklist_url, headers=headers, timeout=30)
+            try:
+                body = resp.json()
+            except Exception:
+                body = resp.text
+
+            service_results["checklist_service"] = {
+                "url": checklist_url,
+                "status_code": resp.status_code,
+                "body": body,
+            }
+
+            if resp.status_code >= 400:
+                return Response(
+                    {
+                        "detail": "Checklist service deep-delete failed.",
+                        "services": service_results,
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+        except Exception as e:
+            service_results["checklist_service"] = {
+                "url": checklist_url,
+                "error": str(e),
+            }
+            return Response(
+                {
+                    "detail": "Error calling Checklist service deep-delete.",
+                    "services": service_results,
+                },
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        # ---------- 3) (Optional) Org service ----------
+        org_deleted = False
+        if delete_org and org_id:
+            org_url = f"{ORG_SERVICE_INTERNAL_BASE}/internal/organizations/{org_id}/deep-delete/"
+            try:
+                resp = requests.delete(org_url, headers=headers, timeout=30)
+                try:
+                    body = resp.json()
+                except Exception:
+                    body = resp.text
+
+                service_results["organization_service"] = {
+                    "url": org_url,
+                    "status_code": resp.status_code,
+                    "body": body,
+                }
+
+                if resp.status_code >= 400:
+                    return Response(
+                        {
+                            "detail": "Organization deep-delete failed.",
+                            "services": service_results,
+                        },
+                        status=status.HTTP_502_BAD_GATEWAY,
+                    )
+                org_deleted = True
+            except Exception as e:
+                service_results["organization_service"] = {
+                    "url": org_url,
+                    "error": str(e),
+                }
+                return Response(
+                    {
+                        "detail": "Error calling Organization service deep-delete.",
+                        "services": service_results,
+                    },
+                    status=status.HTTP_502_BAD_GATEWAY,
+                )
+
+        # ---------- 4) Delete project in this DB ----------
+        project.delete()
+
+        return Response(
+            {
+                "detail": "Project deep-deleted successfully across services.",
+                "project_id": project_id,
+                "organization_id": org_id if delete_org else None,
+                "organization_deleted": org_deleted,
+                "services": service_results,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+from rest_framework import status
 
 class PurposeViewSet(viewsets.ModelViewSet):
     queryset = Purpose.objects.all()
@@ -274,12 +1493,26 @@ class PurposeViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated]
 
     def create(self, request, *args, **kwargs):
-        serializer = self.get_serializer(data=request.data)
+        project_id = request.data.get('project')
+        if not project_id:
+            return Response({'error': 'Project is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+        existing_purpose_count = Purpose.objects.filter(project_id=project_id).count()
+        set_is_current = (existing_purpose_count == 0)
+
+        data = request.data.copy()
+        if set_is_current:
+            data['is_current'] = True
+
+        serializer = self.get_serializer(data=data)
         if not serializer.is_valid():
             print("Validation Errors:", serializer.errors)
             return Response(serializer.errors, status=400)
         self.perform_create(serializer)
         return Response(serializer.data, status=201)
+
+
+
 
 
 class PhaseViewSet(viewsets.ModelViewSet):
@@ -535,6 +1768,67 @@ class GetProjectsByUser(APIView):
         serializer = ProjectSerializer(projects, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+"""
+
+class GetProjectsByUser(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        org_id = getattr(user, "org", None) or getattr(user, "org_id", None)
+
+        if org_id:
+            # ✅ org-based access: user ke org ke saare projects
+            projects = Project.objects.filter(organization_id=org_id)
+        else:
+            # fallback: sirf jo khud ne banaye
+            projects = Project.objects.filter(created_by=user.id)
+
+        serializer = ProjectSerializer(projects, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+"""
+"""
+
+class GetProjectsByUser(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+
+        # 🔍 Debug – dekhna hai kaun user aa raha hai
+        print(
+            "🔹 GetProjectsByUser HIT | id=",
+            getattr(user, "id", None),
+            "| org=",
+            getattr(user, "org", None),
+            "| is_manager=",
+            getattr(user, "is_manager", None),
+            "| is_client=",
+            getattr(user, "is_client", None),
+        )
+
+        # ✅ SPECIAL CASE: tumhara admin (id=555) → org=169 ke saare projects
+        if getattr(user, "id", None) == 555:
+            projects = Project.objects.filter(organization_id=169)
+
+        else:
+            # 🔁 Baaki sab ke liye purana behaviour: jisne banaya uske projects
+            projects = Project.objects.filter(created_by=getattr(user, "id", None))
+
+        data = ProjectSerializer(projects, many=True).data
+
+        print(
+            "🔹 Returning",
+            len(data),
+            "projects for user",
+            getattr(user, "id", None),
+        )
+
+        return Response(data, status=status.HTTP_200_OK)
+
+
+"""
+
     
 
 class BuildingWithLevelsByProject(APIView):
@@ -607,12 +1901,36 @@ class CreatedByMixin:
     def perform_create(self, serializer):
         serializer.save(created_by=self.request.user.id)
 
-class CategoryViewSet(CreatedByMixin, viewsets.ModelViewSet):
+
+class CategoryViewSet(viewsets.ModelViewSet):
     serializer_class = CategorySerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
+        """
+        Default: Only return categories created by the current user.
+        """
         return Category.objects.filter(created_by=self.request.user.id)
+
+    @action(detail=True, methods=['get'], url_path='detail')
+    def get_category_detail(self, request, pk=None):
+        """
+        Custom action: Get category by ID (ignores created_by filter)
+        Example: /categories/<id>/detail/
+        """
+        category = Category.objects.filter(pk=pk).first()
+        if not category:
+            return Response({"error": "Category not found"}, status=404)
+
+        serializer = self.get_serializer(category)
+        return Response(serializer.data)
+
+#class CategoryViewSet(CreatedByMixin, viewsets.ModelViewSet):
+#    serializer_class = CategorySerializer
+#    permission_classes = [IsAuthenticated]
+#
+#    def get_queryset(self):
+#        return Category.objects.filter(created_by=self.request.user.id)
 
 class CategoryLevel1ViewSet(CreatedByMixin, viewsets.ModelViewSet):
     serializer_class = CategoryLevel1Serializer
@@ -700,7 +2018,7 @@ from .serializers import LevelWithFlatsSerializer
 
 class LevelsWithFlatsByBuilding(APIView):
     def get(self, request, building_id):
-        levels = Level.objects.filter(building_id=building_id).order_by('-name')
+        levels = Level.objects.filter(building_id=building_id).order_by('id')
         serializer = LevelWithFlatsSerializer(levels, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
