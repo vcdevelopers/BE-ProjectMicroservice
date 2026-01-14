@@ -33,6 +33,7 @@ from .views import (
     SchedulingCreateAPIView,
     SchedulingListAPIView,
     SchedulingMyListAPIView,
+    FlatsBuildingProjectByIdsAPIView,
 )
 
 
@@ -74,6 +75,11 @@ urlpatterns = [
     path("v2/scheduling/",        SchedulingCreateAPIView.as_view(), name="scheduling-create"),
     path("v2/scheduling/list/",   SchedulingListAPIView.as_view(),  name="scheduling-list"),
     path("v2/scheduling/my/",     SchedulingMyListAPIView.as_view(),name="scheduling-my-list"),
+    path(
+    "flats/building-project/by-ids/",
+    FlatsBuildingProjectByIdsAPIView.as_view(),
+    name="flats-building-project-by-ids",
+),
 
     path('by-ids/', ProjectsByIdsAPIView.as_view(), name='projects-by-ids'),
     path('stages/<int:stage_id>/next/', NextStageAPIView.as_view(), name='next-stage'),

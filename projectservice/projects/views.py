@@ -2093,3 +2093,108 @@ class ProjectsByOwnershipParamView(APIView):
         serializer = ProjectSerializer(projects, many=True)
         print(serializer.data)
         return Response(serializer.data)
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+# views.py (add near other APIViews)
+
+from rest_framework.views import APIView
+from rest_framework.response import Response
+from rest_framework import status, permissions
+
+from .models import Flat, Building, Project
+
+
+class FlatsBuildingProjectByIdsAPIView(APIView):
+    """
+    POST /projects/flats/building-project/by-ids/
+
+    Body:
+    {
+      "flat_ids": [6288, 6289, 7001]
+    }
+
+    Response:
+    {
+      "count": 3,
+      "results": [
+        {"flat_id": 6288, "project_id": 118, "building_id": 171, "project_name": "...", "building_name": "..."},
+        ...
+      ],
+      "not_found": [7001]
+    }
+    """
+    permission_classes = [permissions.IsAuthenticated]
+
+    def post(self, request):
+        flat_ids = request.data.get("flat_ids")
+
+        if not flat_ids or not isinstance(flat_ids, list):
+            return Response(
+                {"detail": "flat_ids is required and must be a list."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # clean + keep order, remove junk
+        cleaned = []
+        for x in flat_ids:
+            try:
+                if x in (None, "", "null"):
+                    continue
+                cleaned.append(int(x))
+            except Exception:
+                continue
+
+        if not cleaned:
+            return Response(
+                {"detail": "flat_ids must contain valid integers."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        # unique ids for query (but we will return in input order)
+        unique_ids = list(dict.fromkeys(cleaned))
+
+        flats = (
+            Flat.objects
+            .select_related("project", "building")
+            .filter(id__in=unique_ids)
+        )
+
+        flat_map = {f.id: f for f in flats}
+
+        results = []
+        not_found = []
+
+        for fid in cleaned:  # input order preserved (including duplicates if user sends)
+            f = flat_map.get(fid)
+            if not f:
+                not_found.append(fid)
+                continue
+
+            results.append({
+                "flat_id": f.id,
+                "project_id": f.project_id,
+                "building_id": f.building_id if f.building_id else None,
+                "project_name": getattr(f.project, "name", None),
+                "building_name": getattr(f.building, "name", None) if f.building_id else None,
+            })
+
+        return Response(
+            {
+                "count": len(results),
+                "results": results,
+                "not_found": not_found,
+            },
+            status=status.HTTP_200_OK,
+        )
