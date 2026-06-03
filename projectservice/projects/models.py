@@ -7,7 +7,7 @@ class AllPurpose(models.Model):
     created_by = models.IntegerField()
     created_at = models.DateTimeField(auto_now_add=True)
 
-    def _str_(self):
+    def __str__(self):
         return self.name
 
 class ClientPurpose(models.Model):
@@ -17,7 +17,7 @@ class ClientPurpose(models.Model):
     assigned_at = models.DateTimeField(auto_now_add=True)
     delete=models.BooleanField(default=False)
 
-    def _str_(self):
+    def __str__(self):
         return f"Client {self.client_id} - {self.purpose.name}"
 
 
@@ -63,9 +63,8 @@ class Purpose(models.Model):
 
     class Meta:
         unique_together = ('project', 'name')
-        constraints = [
-            models.UniqueConstraint(fields=['project'], condition=Q(is_current=True), name='unique_current_purpose_per_project')
-        ]
+#        constraints = [
+#            models.UniqueConstraint(fields=['project'], condition=Q(is_current=True), name='unique_current_purpose_per_project')]
 
     def __str__(self):
         return f"{self.project.name}  {self.name}"
@@ -104,7 +103,7 @@ class Level(models.Model):
     name = models.CharField(max_length=20, null=False, blank=False)
     building = models.ForeignKey(Building, on_delete=models.CASCADE)
 
-    class meta:
+    class Meta:
         unique_together=('name','building')
 
     def __str__(self):

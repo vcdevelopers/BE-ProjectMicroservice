@@ -2,3 +2,69 @@
 \env
 /venv
 \venv
+
+# Virtual environment
+rnv/
+../rnv/
+
+__pycache__/
+*.pyc
+venv/
+*.sqlite3
+
+.venv/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Database files
+db.sqlite3
+db.sqlite3.*
+*.sqlite3
+*.sqlite3.*
+
+media/
+# Logs
+logs/
+*.log
+*.log.*
+
+# Zip files
+*.zip
+
+# Data dumps
+*.json
+
+# Python
+venv/
+__pycache__/
+*.pyc
+
+*.log
+*.log.*
+
+*.sqlite3
+*.zip
+
+# Logs
+logs/
+*.log
+
+# Media uploads
+media/
+
+# Static collected files
+staticfiles/
+
+# Environment files
+.env
+
+# Backup files
+*.bak
+*.save
+*.tar.gz
+
+# IDE
+.vscode/
+.idea/

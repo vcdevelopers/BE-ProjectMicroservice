@@ -1,3 +1,4 @@
+
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.decorators import action
@@ -25,8 +26,11 @@ from .serializers import (
     ,BuildingWithAllDetailsSerializer,TransferRuleSerializer,CategorySimpleSerializer,
        CategoryLevel1SimpleSerializer, CategoryLevel2SimpleSerializer,
     CategoryLevel3SimpleSerializer, CategoryLevel4SimpleSerializer,
-    CategoryLevel5SimpleSerializer, CategoryLevel6SimpleSerializer
-
+    CategoryLevel5SimpleSerializer, CategoryLevel6SimpleSerializer,
+PhasePurposeLightweightSerializer, StagePhaseLightweightSerializer,
+BuildingLightweightSerializer,
+FlatLightweightSerializer,
+ProjectNameIdSerializer
 )
 # Base URLs for internal microservice calls
 USER_SERVICE_INTERNAL_BASE = "https://konstruct.world/users"
@@ -694,21 +698,111 @@ class ClientPurposeCreateAPIView(generics.CreateAPIView):
 
 
 
+#class ProjectsByIdsAPIView(APIView):
+#    permission_classes = [permissions.IsAuthenticated]  # or AllowAny if public
+
+#    def post(self, request):
+#        ids = request.data.get("ids")
+#        if not ids or not isinstance(ids, list):
+#            return Response({"detail": "List of ids required as 'ids'"}, status=400)
+#        
+#        projects = Project.objects.filter(id__in=ids)
+#        data = ProjectSerializer(projects, many=True).data
+
+        # Return as dict: {id: project_obj}
+#        result = {str(item['id']): item for item in data}
+#        return Response(result,status=200)
+
 class ProjectsByIdsAPIView(APIView):
-    permission_classes = [permissions.IsAuthenticated]  # or AllowAny if public
 
     def post(self, request):
         ids = request.data.get("ids")
+
         if not ids or not isinstance(ids, list):
-            return Response({"detail": "List of ids required as 'ids'"}, status=400)
-        
+            return Response(
+                {"detail": "List of ids required as 'ids'"},
+                status=400
+            )
+
         projects = Project.objects.filter(id__in=ids)
-        data = ProjectSerializer(projects, many=True).data
 
-        # Return as dict: {id: project_obj}
+        serializer = ProjectSerializer(
+            projects,
+            many=True,
+            context={"request": request}
+        )
+        data = serializer.data
+
+        # 🔹 collect org ids
+        org_ids = list(set(
+            p.organization_id for p in projects if p.organization_id
+        ))
+
+        debug = {
+            "org_ids": org_ids,
+            "calls": []
+        }
+
+        # 🔹 headers
+        headers = {}
+        token = request.headers.get("Authorization")
+        if token:
+            headers["Authorization"] = token if token.startswith("Bearer ") else f"Bearer {token}"
+
+        # 🔹 fetch org logos
+        org_logo_map = {}
+
+        for org_id in org_ids:
+            url = f"https://konstruct.world/organizations/organizations/{org_id}/"
+
+            call_debug = {
+                "org_id": org_id,
+                "url": url
+            }
+
+            try:
+                resp = requests.get(url, headers=headers, timeout=5)
+
+                call_debug["status_code"] = resp.status_code
+
+                if resp.status_code == 200:
+                    org_data = resp.json()
+                    logo = org_data.get("logo")
+
+                    call_debug["logo"] = logo
+
+                    if logo:
+                        logo = request.build_absolute_uri(logo)
+
+                    org_logo_map[org_id] = logo
+                else:
+                    call_debug["error"] = resp.text[:200]
+                    org_logo_map[org_id] = None
+
+            except Exception as e:
+                call_debug["exception"] = str(e)
+                org_logo_map[org_id] = None
+
+            debug["calls"].append(call_debug)
+
+        # 🔹 attach logo
+        for item in data:
+            org_id = item.get("organization_id")
+
+            try:
+                org_id = int(org_id) if org_id is not None else None
+            except:
+                org_id = None
+
+            item["organization_logo"] = org_logo_map.get(org_id)
+
         result = {str(item['id']): item for item in data}
-        return Response(result,status=200)
 
+        # 🔥 TEMP: include debug info
+        return Response({
+            "data": result,
+            "debug": debug
+        }, status=200)
 
 
 class ClientPurposeListAPIView(generics.ListAPIView):
@@ -786,9 +880,18 @@ class OrgProjectUserSummaryAPIView(APIView):
 
 
 class CategorySimpleViewSet(viewsets.ModelViewSet):
-    queryset = Category.objects.all()
+    #queryset = Category.objects.all()
     serializer_class = CategorySimpleSerializer
+    def get_queryset(self):
 
+        queryset = Category.objects.all()
+
+        project_id = self.request.query_params.get("project_id")
+
+        if project_id:
+            queryset = queryset.filter(project=project_id)
+
+        return queryset.order_by("name")
 
 class UnitListAPIView(APIView):
     def get(self, request):
@@ -1484,6 +1587,11 @@ class ProjectViewSet(viewsets.ModelViewSet):
             status=status.HTTP_200_OK,
         )
 
+    @action(detail=False, methods=['get'], url_path='project-name-id')
+    def project_name_id(self, request):
+        projects = Project.objects.all().only("id", "name")
+        serializer = ProjectNameIdSerializer(projects, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
 from rest_framework import status
 
@@ -1492,27 +1600,98 @@ class PurposeViewSet(viewsets.ModelViewSet):
     serializer_class = PurposeSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    #def create(self, request, *args, **kwargs):
+    #    project_id = request.data.get('project')
+    #    if not project_id:
+    #        return Response({'error': 'Project is required'}, status=status.HTTP_400_BAD_REQUEST)
+
+    #    existing_purpose_count = Purpose.objects.filter(project_id=project_id).count()
+    #    set_is_current = (existing_purpose_count == 0)
+
+    #     data = request.data.copy()
+    #    if set_is_current:
+    #        data['is_current'] = True
+
+    #    serializer = self.get_serializer(data=data)
+    #    if not serializer.is_valid():
+
+     #       print("Validation Errors:") 
+
+    @action(detail=False, methods=['get'], url_path='by-purpose')
+    def by_purpose(self, request):
+        client_purpose_id = request.query_params.get('client_purpose_id')
+        project_id = request.query_params.get('project_id')
+
+        if not client_purpose_id or not project_id:
+            return Response(
+                {"error": "client_purpose_id and project_id are required"},
+                status=400
+            )
+
+        try:
+            purpose = Purpose.objects.get(
+                name_id=client_purpose_id,
+                project_id=project_id
+            )
+        except Purpose.DoesNotExist:
+            return Response(
+                {"error": "Purpose not found for given client_purpose_id and project"},
+                status=404
+            )
+
+        queryset = self.get_queryset().filter(
+            purpose_id=purpose.id,
+            project_id=project_id
+        )
+
+        serializer = self.get_serializer(queryset, many=True)
+        return Response(serializer.data)
+
+    def get_queryset(self):
+        queryset = Purpose.objects.all()
+        
+        project_id = self.request.query_params.get('project_id')
+    
+        if project_id:
+            queryset = queryset.filter(project_id=project_id)
+    
+        return queryset
     def create(self, request, *args, **kwargs):
         project_id = request.data.get('project')
+    
         if not project_id:
-            return Response({'error': 'Project is required'}, status=status.HTTP_400_BAD_REQUEST)
-
-        existing_purpose_count = Purpose.objects.filter(project_id=project_id).count()
+            return Response(
+                {'error': 'Project is required'},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+    
+        existing_purpose_count = Purpose.objects.filter(
+            project_id=project_id
+        ).count()
+    
         set_is_current = (existing_purpose_count == 0)
-
+    
         data = request.data.copy()
+    
         if set_is_current:
             data['is_current'] = True
-
+    
         serializer = self.get_serializer(data=data)
+    
         if not serializer.is_valid():
             print("Validation Errors:", serializer.errors)
-            return Response(serializer.errors, status=400)
-        self.perform_create(serializer)
-        return Response(serializer.data, status=201)
-
-
-
+    
+            return Response(
+                serializer.errors,
+                status=status.HTTP_400_BAD_REQUEST
+            )
+    
+        serializer.save()
+    
+        return Response(
+            serializer.data,
+            status=status.HTTP_201_CREATED
+        )
 
 
 class PhaseViewSet(viewsets.ModelViewSet):
@@ -1527,13 +1706,40 @@ class PhaseViewSet(viewsets.ModelViewSet):
             return Response(serializer.errors, status=400)
         self.perform_create(serializer)
         return Response(serializer.data, status=201)
-    
+
     @action(detail=False, methods=['get'], url_path='by-purpose/(?P<purpose_id>[^/.]+)')
     def by_purpose(self, request, purpose_id=None):
         phases = self.get_queryset().filter(purpose_id=purpose_id)
         serializer = self.get_serializer(phases, many=True)
         return Response(serializer.data)
-    
+
+    @action(detail=False, methods=['get'], url_path='by-client-purpose')
+    def by_client_purpose(self, request):
+        client_purpose_id = request.query_params.get('client_purpose_id')
+        project_id = request.query_params.get('project_id')
+
+        if not client_purpose_id or not project_id:
+            return Response(
+                {"error": "client_purpose_id and project_id are required"},
+                status=400
+            )
+
+        try:
+            purpose = Purpose.objects.get(
+                name_id=client_purpose_id,
+                project_id=project_id
+            )
+        except Purpose.DoesNotExist:
+            return Response(
+                {"error": "No Purpose found for this client purpose in this project"},
+                status=404
+            )
+
+        queryset = Phase.objects.filter(purpose_id=purpose.id)
+
+        serializer = self.get_serializer(queryset, many=True)
+
+        return Response(serializer.data)
 
 class StageViewSet(viewsets.ModelViewSet):
     queryset = Stage.objects.all()
@@ -1548,10 +1754,49 @@ class StageViewSet(viewsets.ModelViewSet):
         self.perform_create(serializer)
         return Response(serializer.data, status=201)
 
+    @action(detail=False, methods=['get'], url_path='by-context')
+    def by_context(self, request):
+        project_id = request.query_params.get('project_id')
+        purpose_id = request.query_params.get('purpose_id')
+        phase_id = request.query_params.get('phase_id')
+
+        if not project_id or not purpose_id or not phase_id:
+            return Response(
+                {"error": "project_id, purpose_id and phase_id are required"},
+                status=400
+            )
+
+        queryset = self.get_queryset().filter(
+            project_id=project_id,
+            purpose_id=purpose_id,
+            phase_id=phase_id
+        )
+
+        serializer = self.get_serializer(queryset, many=True)
+        return Response(serializer.data) 
+
+
 class BuildingViewSet(viewsets.ModelViewSet):
     queryset = Building.objects.all()
     serializer_class = BuildingSerializer
     permission_classes = [permissions.IsAuthenticated]
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+    
+        project_id = self.request.query_params.get("project_id")
+        building_id = self.request.query_params.get("building_id")
+    
+        # Filter by project
+        if project_id:
+            queryset = queryset.filter(project_id=project_id)
+    
+        # Filter specific tower
+        if building_id:
+            queryset = queryset.filter(id=building_id)
+    
+        return queryset
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
         if not serializer.is_valid():
@@ -1561,17 +1806,54 @@ class BuildingViewSet(viewsets.ModelViewSet):
         return Response(serializer.data, status=201)
 
 
+#class LevelViewSet(viewsets.ModelViewSet):
+#    queryset = Level.objects.all()
+#    serializer_class = LevelSerializer
+#    permission_classes = [permissions.IsAuthenticated]
+
+#    def create(self, request, *args, **kwargs):
+#        serializer = self.get_serializer(data=request.data)
+#        if not serializer.is_valid():
+#            print("Validation Errors:", serializer.errors)
+#            return Response(serializer.errors, status=400)
+#        self.perform_create(serializer)
+#        return Response(serializer.data, status=201)
+
 class LevelViewSet(viewsets.ModelViewSet):
     queryset = Level.objects.all()
     serializer_class = LevelSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+
+        project_id = self.request.query_params.get("project_id")
+        building_id = self.request.query_params.get("building_id")
+        level_id = self.request.query_params.get("level_id")
+
+        # Project filter
+        if project_id:
+            queryset = queryset.filter(building__project_id=project_id)
+
+        # Tower filter
+        if building_id:
+            queryset = queryset.filter(building_id=building_id)
+
+        # Specific floor filter
+        if level_id:
+            queryset = queryset.filter(id=level_id)
+
+        return queryset
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
+
         if not serializer.is_valid():
             print("Validation Errors:", serializer.errors)
             return Response(serializer.errors, status=400)
+
         self.perform_create(serializer)
+
         return Response(serializer.data, status=201)
 
 class ZoneViewSet(viewsets.ModelViewSet):
@@ -1600,27 +1882,87 @@ class FlattypeViewSet(viewsets.ModelViewSet):
 
 
 import traceback
+#class FlatViewSet(viewsets.ModelViewSet):
+#    queryset = Flat.objects.all()
+#    serializer_class = FlatSerializer
+#    permission_classes = [permissions.IsAuthenticated]
+
+#    def create(self, request, *args, **kwargs):
+#        serializer = self.get_serializer(data=request.data)
+#        if not serializer.is_valid():
+#            print("Validation Errors:", serializer.errors)
+#            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+#        try:
+#            self.perform_create(serializer)
+#            return Response(serializer.data, status=status.HTTP_201_CREATED)
+#        except Exception as e:
+#            print("Exception occurred while saving Flat:", str(e))
+#            traceback.print_exc()  # This prints the full stack trace
+#            return Response(
+#                {"error": "Internal Server Error", "details": str(e)},
+#                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+#            )
+
 class FlatViewSet(viewsets.ModelViewSet):
     queryset = Flat.objects.all()
     serializer_class = FlatSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+
+        project_id = self.request.query_params.get("project_id")
+        building_id = self.request.query_params.get("building_id")
+        level_id = self.request.query_params.get("level_id")
+        flat_id = self.request.query_params.get("flat_id")
+
+        # Project filter
+        if project_id:
+            queryset = queryset.filter(project_id=project_id)
+
+        # Tower filter
+        if building_id:
+            queryset = queryset.filter(building_id=building_id)
+
+        # Floor filter
+        if level_id:
+            queryset = queryset.filter(level_id=level_id)
+
+        # Specific flat
+        if flat_id:
+            queryset = queryset.filter(id=flat_id)
+
+        return queryset
+
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
+
         if not serializer.is_valid():
             print("Validation Errors:", serializer.errors)
-            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
-        try:
-            self.perform_create(serializer)
-            return Response(serializer.data, status=status.HTTP_201_CREATED)
-        except Exception as e:
-            print("Exception occurred while saving Flat:", str(e))
-            traceback.print_exc()  # This prints the full stack trace
             return Response(
-                {"error": "Internal Server Error", "details": str(e)},
-                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                serializer.errors,
+                status=status.HTTP_400_BAD_REQUEST
             )
 
+        try:
+            self.perform_create(serializer)
+
+            return Response(
+                serializer.data,
+                status=status.HTTP_201_CREATED
+            )
+
+        except Exception as e:
+            print("Exception occurred while saving Flat:", str(e))
+            traceback.print_exc()
+
+            return Response(
+                {
+                    "error": "Internal Server Error",
+                    "details": str(e)
+                },
+                status=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            )
 
 class PurposeListByProject(APIView):
     permission_classes = [permissions.IsAuthenticated]
@@ -1640,6 +1982,23 @@ class PhaseListByProject(APIView):
         serializer = PhaseSerializer(phases, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+class PhaseLightweightListAPIView(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, project_id):
+
+        phases = Phase.objects.filter(
+            project_id=project_id
+        ).select_related(
+            'purpose__name__purpose'
+        )
+
+        serializer = PhasePurposeLightweightSerializer(
+            phases,
+            many=True
+        )
+
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
 class PhaseCreateView(APIView):
     permission_classes = [permissions.IsAuthenticated]
@@ -1680,6 +2039,25 @@ class StageListByPhase(APIView):
         serializer = StageSerializer(stages, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+class StageListByPhaseId(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, phase_id):
+
+        stages = Stage.objects.filter(
+            phase_id=phase_id
+        ).select_related('phase')
+
+        serializer = StagePhaseLightweightSerializer(
+            stages,
+            many=True
+        )
+
+        return Response(
+            serializer.data,
+            status=status.HTTP_200_OK
+        )
+
 # Buildings by Project
 class BuildingListByProject(APIView):
     def get(self, request, project_id):
@@ -1689,6 +2067,24 @@ class BuildingListByProject(APIView):
         # print(serializer.data)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+class BuildingListByProjectId(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, project_id):
+
+        buildings = Building.objects.filter(
+            project_id=project_id
+        )
+
+        serializer = BuildingLightweightSerializer(
+            buildings,
+            many=True
+        )
+
+        return Response(
+            serializer.data,
+            status=status.HTTP_200_OK
+        )
 
 # Levels by Building
 class LevelListByBuilding(APIView):
@@ -1740,6 +2136,25 @@ class FlatListByLevel(APIView):
         serializer = FlatSerializer(flats, many=True)
         return Response(serializer.data, status=status.HTTP_200_OK)
 
+class FlatListByLevelId(APIView):
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, level_id):
+
+        flats = Flat.objects.filter(
+            level_id=level_id
+        ).select_related('flattype')
+
+        serializer = FlatLightweightSerializer(
+            flats,
+            many=True
+        )
+
+        return Response(
+            serializer.data,
+            status=status.HTTP_200_OK
+        )
+
 # Flat by Flattype
 class FlatListByFlattype(APIView):
     def get(self, request, flattype_id):
@@ -1765,7 +2180,7 @@ class GetProjectsByUser(APIView):
     def get(self, request):
         user = request.user 
         projects = Project.objects.filter(created_by=user.id) 
-        serializer = ProjectSerializer(projects, many=True)
+        serializer = ProjectSerializer(projects, many=True, context={'request': request})
         return Response(serializer.data, status=status.HTTP_200_OK)
 
 """
@@ -1875,9 +2290,34 @@ class BulkLevelZonesSubzonesCreateAPIView(APIView):
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
     
 
+#class RoomViewSet(viewsets.ModelViewSet):
+#    queryset = Rooms.objects.all()
+#    serializer_class = RoomSerializer
+#
+#    def create(self, request, *args, **kwargs):
+#        serializer = self.get_serializer(data=request.data)
+#        if not serializer.is_valid():
+#            print("Validation Errors:", serializer.errors)
+#            return Response(serializer.errors, status=400)
+#        self.perform_create(serializer)
+#        return Response(serializer.data, status=201)
+#    
+#    @action(detail=False, methods=['get'])
+#    def by_project(self, request):
+#        project_id = request.query_params.get('project_id')
+#        if not project_id:
+#            return Response({"error": "project_id is required."}, status=400)
+#        rooms = Rooms.objects.filter(Project_id=project_id)
+#        serializer = self.get_serializer(rooms, many=True)
+#        return Response(serializer.data)
+from rest_framework.decorators import action
+from rest_framework.response import Response
+from rest_framework import status
+
 class RoomViewSet(viewsets.ModelViewSet):
     queryset = Rooms.objects.all()
     serializer_class = RoomSerializer
+    permission_classes = [permissions.IsAuthenticated]
 
     def create(self, request, *args, **kwargs):
         serializer = self.get_serializer(data=request.data)
@@ -1886,38 +2326,91 @@ class RoomViewSet(viewsets.ModelViewSet):
             return Response(serializer.errors, status=400)
         self.perform_create(serializer)
         return Response(serializer.data, status=201)
-    
+
     @action(detail=False, methods=['get'])
     def by_project(self, request):
         project_id = request.query_params.get('project_id')
         if not project_id:
             return Response({"error": "project_id is required."}, status=400)
+
         rooms = Rooms.objects.filter(Project_id=project_id)
         serializer = self.get_serializer(rooms, many=True)
         return Response(serializer.data)
 
+    @action(detail=False, methods=['get'], url_path='by-flat/(?P<flat_id>[^/.]+)')
+    def by_flat(self, request, flat_id=None):
+        try:
+            flat = Flat.objects.select_related("flattype").prefetch_related("flattype__rooms").get(id=flat_id)
+        except Flat.DoesNotExist:
+            return Response({"error": "Flat not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if not flat.flattype:
+            return Response(
+                {"error": "This flat has no flattype assigned.", "flat_id": flat.id},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        rooms = flat.flattype.rooms.all()
+        serializer = self.get_serializer(rooms, many=True)
+
+        return Response({
+            "flat_id": flat.id,
+            "flat_number": flat.number,
+            "flattype_id": flat.flattype.id,
+            "flattype_name": flat.flattype.type_name,
+            "rooms": serializer.data,
+        }, status=status.HTTP_200_OK)
 
 class CreatedByMixin:
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user.id)
+      	  serializer.save(created_by=self.request.user.id)
 
+
+#class CategoryViewSet(viewsets.ModelViewSet):
+#    serializer_class = CategorySerializer
+#    permission_classes = [IsAuthenticated]
+#
+#    def get_queryset(self):
+#        """
+#        Default: Only return categories created by the current user.
+#        """
+#        return Category.objects.filter(created_by=self.request.user.id)
+#
+#    @action(detail=True, methods=['get'], url_path='detail')
+#    def get_category_detail(self, request, pk=None):
+#        """
+#        Custom action: Get category by ID (ignores created_by filter)
+#        Example: /categories/<id>/detail/
+#        """
+#        category = Category.objects.filter(pk=pk).first()
+#        if not category:
+#            return Response({"error": "Category not found"}, status=404)
+#
+#        serializer = self.get_serializer(category)
+#        return Response(serializer.data)
+
+from django.db.models import Q
 
 class CategoryViewSet(viewsets.ModelViewSet):
     serializer_class = CategorySerializer
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        """
-        Default: Only return categories created by the current user.
-        """
-        return Category.objects.filter(created_by=self.request.user.id)
+        project_id = self.request.query_params.get("project_id")
+
+        queryset = Category.objects.all()
+
+        if project_id:
+            queryset = queryset.filter(project_id=project_id)
+
+        queryset = queryset.filter(
+            Q(created_by=self.request.user.id) | Q(created_by__isnull=True)
+        )
+
+        return queryset.order_by("name")
 
     @action(detail=True, methods=['get'], url_path='detail')
     def get_category_detail(self, request, pk=None):
-        """
-        Custom action: Get category by ID (ignores created_by filter)
-        Example: /categories/<id>/detail/
-        """
         category = Category.objects.filter(pk=pk).first()
         if not category:
             return Response({"error": "Category not found"}, status=404)
@@ -2050,20 +2543,20 @@ class TransferRuleViewSet(viewsets.ModelViewSet):
         return Response({"message": "Saved!", "data": serializer.data}, status=200)
     
 
-class ProjectsByIdsAPIView(APIView):
-    permission_classes = [permissions.IsAuthenticated]  # or AllowAny if public
-
-    def post(self, request):
-        ids = request.data.get("ids")
-        if not ids or not isinstance(ids, list):
-            return Response({"detail": "List of ids required as 'ids'"}, status=400)
-        
-        projects = Project.objects.filter(id__in=ids)
-        data = ProjectSerializer(projects, many=True).data
+#class ProjectsByIdsAPIView(APIView):
+#    permission_classes = [permissions.IsAuthenticated]  # or AllowAny if public
+#
+#    def post(self, request):
+#        ids = request.data.get("ids")
+#        if not ids or not isinstance(ids, list):
+#            return Response({"detail": "List of ids required as 'ids'"}, status=400)
+#
+#        projects = Project.objects.filter(id__in=ids)
+#        data = ProjectSerializer(projects, many=True).data
 
         # Return as dict: {id: project_obj}
-        result = {str(item['id']): item for item in data}
-        return Response(result,status=200)
+#        result = {str(item['id']): item for item in data}
+#        return Response(result,status=200)
 
 
 class ProjectsByOrganizationView(APIView):
@@ -2072,6 +2565,35 @@ class ProjectsByOrganizationView(APIView):
         serializer = ProjectSerializer(projects, many=True)
         return Response(serializer.data)
     
+
+#class ProjectsByOwnershipParamView(APIView):
+#    permission_classes = [IsAuthenticated]
+#
+#    def get(self, request):
+#        entity_id = request.query_params.get('entity_id')
+#        company_id = request.query_params.get('company_id')
+#        organization_id = request.query_params.get('organization_id')
+#
+#        if entity_id:
+#            projects = Project.objects.filter(entity_id=entity_id)
+#        elif company_id:
+#            projects = Project.objects.filter(company_id=company_id)
+#        elif organization_id:
+#            projects = Project.objects.filter(organization_id=organization_id)
+#        else:
+#            projects = Project.objects.none()
+#
+#        serializer = ProjectSerializer(projects, many=True)
+#        print(serializer.data)
+#        return Response(serializer.data)
+
+import requests
+from rest_framework.views import APIView
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+from .models import Project
+from .serializers import ProjectSerializer
+
 
 class ProjectsByOwnershipParamView(APIView):
     permission_classes = [IsAuthenticated]
@@ -2091,21 +2613,32 @@ class ProjectsByOwnershipParamView(APIView):
             projects = Project.objects.none()
 
         serializer = ProjectSerializer(projects, many=True)
-        print(serializer.data)
-        return Response(serializer.data)
+        data = serializer.data
 
+        logo = None
 
+        # Call organization service if organization_id exists
+        if organization_id:
+            try:
+                url = f"https://konstruct.world/organizations/organizations/{organization_id}/"
 
+                headers = {
+                    "Authorization": request.headers.get("Authorization")
+                }
 
+                response = requests.get(url, headers=headers)
 
+                if response.status_code == 200:
+                    org_data = response.json()
+                    logo = org_data.get("logo")
 
+            except Exception as e:
+                print("Organization API error:", e)
 
-
-
-
-
-
-
+        return Response({
+            "organization_logo": logo,
+            "projects": data
+        })
 
 # views.py (add near other APIViews)
 

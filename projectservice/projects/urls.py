@@ -34,6 +34,9 @@ from .views import (
     SchedulingListAPIView,
     SchedulingMyListAPIView,
     FlatsBuildingProjectByIdsAPIView,
+PhaseLightweightListAPIView,
+StageListByPhaseId, BuildingListByProjectId,
+FlatListByLevelId
 )
 
 
@@ -81,10 +84,26 @@ urlpatterns = [
     name="flats-building-project-by-ids",
 ),
 
-    path('by-ids/', ProjectsByIdsAPIView.as_view(), name='projects-by-ids'),
+    path('projects/by-ids/', ProjectsByIdsAPIView.as_view(), name='projects-by-ids'),
     path('stages/<int:stage_id>/next/', NextStageAPIView.as_view(), name='next-stage'),
     path('category-tree-by-project/', CategoryTreeByProjectAPIView.as_view()),
     path('phases/by-project/<int:project_id>/', PhaseListByProject.as_view(), name='phases-by-project'),
+path(
+    'phases/list/<int:project_id>/',
+    PhaseLightweightListAPIView.as_view(),
+    name='phases-listt'
+),
+path(
+    'stages/list/by_phase/<int:phase_id>/',
+    StageListByPhaseId.as_view(),
+    name='stage-list-by-phase'),
+path(
+    'buildings/list/by_project/<int:project_id>/',
+    BuildingListByProjectId.as_view(),
+    name='building-list-by-project'
+),
+    path('flats/list/by_level/<int:level_id>/', FlatListByLevelId.as_view(), name='flat-list-by-level'),
+
     path('purpose/get-purpose-details-by-project-id/<int:project_id>/', PurposeListByProject.as_view(), name='purpose-by-project'),
     path('get-stage-details-by-project-id/<int:project_id>/', StageListByProject.as_view(),name='stage_list_project'),
     path('phase/create-phases/', PhaseCreateView.as_view(), name='create-phase'),

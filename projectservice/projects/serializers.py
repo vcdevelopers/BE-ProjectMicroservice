@@ -230,11 +230,42 @@ class ClientPurposeSerializer(serializers.ModelSerializer):
     purpose_id = serializers.PrimaryKeyRelatedField(queryset=AllPurpose.objects.all(), source='purpose', write_only=True)
     class Meta:
         model = ClientPurpose
-        fields = ['id', 'client_id', 'purpose', 'purpose_id', 'assigned_by', 'assigned_at']
+        fields = ['id', 'client_id', 'purpose', 'purpose_id' , 'assigned_by', 'assigned_at']
         read_only_fields = ['assigned_by', 'assigned_at']
 
+class ZoneSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Zone
+        fields = ['id', 'name']
+
+class BuildingSerializer(serializers.ModelSerializer):
+    zones = ZoneSerializer(many=True, source='zone_set', read_only=True)
+
+    class Meta:
+        model = Building
+        fields = ['id', 'name','project', 'zones']
+
+class BuildingLightweightSerializer(serializers.ModelSerializer):
+    building_id = serializers.IntegerField(
+        source='id',
+        read_only=True
+    )
+
+    building_name = serializers.CharField(
+        source='name',
+        read_only=True
+    )
+
+    class Meta:
+        model = Building
+        fields = [
+            'building_id',
+            'building_name'
+        ]
 
 class ProjectSerializer(serializers.ModelSerializer):
+    buildings = BuildingSerializer(many=True, source="building_set", read_only=True)
+
     class Meta:
         model = Project
         fields = '__all__'
@@ -280,6 +311,13 @@ class ProjectSerializer(serializers.ModelSerializer):
                 raise serializers.ValidationError({"created_by": "User does not exist."})
         return data
 
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if instance.image and "image" in data and data["image"]:
+            request = self.context.get("request")
+            if request:
+                data["image"] = request.build_absolute_uri(instance.image.url)
+        return data
 
 # class PurposeSerializer(serializers.ModelSerializer):
 #     name = ClientPurposeSerializer(read_only=True)
@@ -300,6 +338,12 @@ def safe_debug_print(request, *args, **kwargs):
     if request is not None and not (len(sys.argv) > 1 and sys.argv[0].endswith('manage.py')):
         print(*args, **kwargs)
 
+# serializers.py
+
+class ProjectNameIdSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Project
+        fields = ["id", "name"]
 
 class PurposeSerializer(serializers.ModelSerializer):
     name = ClientPurposeSerializer(read_only=True)
@@ -385,7 +429,37 @@ class PhaseSerializer(serializers.ModelSerializer):
         model = Phase
         fields = ['id', 'project', 'purpose', 'purpose_id', 'name', 'is_active','sequence']
 
+from rest_framework import serializers
 
+class PhasePurposeLightweightSerializer(serializers.ModelSerializer):
+    phase_id = serializers.IntegerField(
+        source='id',
+        read_only=True
+    )
+
+    purpose_id = serializers.IntegerField(
+        source='purpose.name.purpose.id',
+        read_only=True
+    )
+
+    purpose_name = serializers.CharField(
+        source='purpose.name.purpose.name',
+        read_only=True
+    )
+
+    phase_name = serializers.CharField(
+        source='name',
+        read_only=True
+    )
+
+    class Meta:
+        model = Phase
+        fields = [
+            'phase_id',
+            'phase_name',
+            'purpose_id',
+            'purpose_name'
+        ]
 
 class StageSerializer(serializers.ModelSerializer):
     purpose = PurposeSerializer(read_only=True)
@@ -399,6 +473,35 @@ class StageSerializer(serializers.ModelSerializer):
         model = Stage
         fields = ['id','project','purpose', 'purpose_id', 'phase', 'name', 'sequence', 'is_active']
 
+class StagePhaseLightweightSerializer(serializers.ModelSerializer):
+    stage_id = serializers.IntegerField(
+        source='id',
+        read_only=True
+    )
+
+    stage_name = serializers.CharField(
+        source='name',
+        read_only=True
+    )
+
+    phase_id = serializers.IntegerField(
+        source='phase.id',
+        read_only=True
+    )
+
+    phase_name = serializers.CharField(
+        source='phase.name',
+        read_only=True
+    )
+
+    class Meta:
+        model = Stage
+        fields = [
+            'phase_id',
+            'phase_name',
+            'stage_id',
+            'stage_name'
+        ]
 
 
 class SubzoneSerializer(serializers.ModelSerializer):
@@ -426,6 +529,35 @@ class FlatSerializer(serializers.ModelSerializer):
         model = Flat
         fields = ['id', 'project', 'building', 'level', 'flattype', 'number']
 
+class FlatLightweightSerializer(serializers.ModelSerializer):
+    flat_id = serializers.IntegerField(
+        source='id',
+        read_only=True
+    )
+
+    flat_number = serializers.CharField(
+        source='number',
+        read_only=True
+    )
+
+    flat_type_id = serializers.IntegerField(
+        source='flattype.id',
+        read_only=True
+    )
+
+    flat_type_name = serializers.CharField(
+        source='flattype.type_name',
+        read_only=True
+    )
+
+    class Meta:
+        model = Flat
+        fields = [
+            'flat_id',
+            'flat_number',
+            'flat_type_id',
+            'flat_type_name'
+        ]
 
 class FlatTypeMiniSerializer(serializers.ModelSerializer):
     class Meta:
@@ -689,26 +821,14 @@ class TransferRuleSerializer(serializers.ModelSerializer):
         return None
 
 
-class ZoneSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Zone
-        fields = ['id', 'name']
-
-class BuildingSerializer(serializers.ModelSerializer):
-    zones = ZoneSerializer(many=True, source='zone_set', read_only=True)
-
-    class Meta:
-        model = Building
-        fields = ['id', 'name','project', 'zones']
-
-class ProjectSerializer(serializers.ModelSerializer):
-    buildings = BuildingSerializer(many=True, source='building_set', read_only=True)
-    class Meta:
-        model = Project
-        fields = [
-            'id', 'name', 'organization_id', 'company_id', 'entity_id', 'image', 'created_by','buildings','skip_supervisory','checklist_repoetory',
-'maker_to_chechker',
-        ]
+#class ProjectSerializer(serializers.ModelSerializer):
+#    buildings = BuildingSerializer(many=True, source='building_set', read_only=True)
+#    class Meta:
+#        model = Project
+#        fields = [
+#            'id', 'name', 'organization_id', 'company_id', 'entity_id', 'image', 'created_by','buildings','skip_supervisory','checklist_repoetory',
+#'maker_to_chechker',
+#        ]
 
 
 class CategoryLevel6TreeSerializer(serializers.ModelSerializer):
