@@ -315,9 +315,63 @@ class ProjectSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         if instance.image and "image" in data and data["image"]:
             request = self.context.get("request")
-            if request:
-                data["image"] = request.build_absolute_uri(instance.image.url)
         return data
+
+
+class SiteGeoFenceSerializer(serializers.ModelSerializer):
+    is_geofence_configured = serializers.BooleanField(read_only=True)
+    status = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Project
+        fields = [
+            'id',
+            'name',
+            'latitude',
+            'longitude',
+            'geofence_radius',
+            'geofence_enabled',
+            'updated_by',
+            'updated_at',
+            'is_geofence_configured',
+            'status',
+        ]
+
+    def get_status(self, obj):
+        if not obj.is_geofence_configured:
+            return "LOCATION_NOT_CONFIGURED"
+        if not obj.geofence_enabled:
+            return "GEOFENCE_DISABLED"
+        return "GEOFENCE_ENABLED"
+
+
+class SiteGeoFenceUpdateSerializer(serializers.Serializer):
+    latitude = serializers.DecimalField(max_digits=11, decimal_places=8, required=False, allow_null=True)
+    longitude = serializers.DecimalField(max_digits=11, decimal_places=8, required=False, allow_null=True)
+    geofence_radius = serializers.IntegerField(default=100, required=False)
+    geofence_enabled = serializers.BooleanField(default=True, required=False)
+
+    def validate_latitude(self, value):
+        if value is not None:
+            f_val = float(value)
+            if not (-90.0 <= f_val <= 90.0):
+                raise serializers.ValidationError("Latitude must be between -90 and 90 degrees.")
+        return value
+
+    def validate_longitude(self, value):
+        if value is not None:
+            f_val = float(value)
+            if not (-180.0 <= f_val <= 180.0):
+                raise serializers.ValidationError("Longitude must be between -180 and 180 degrees.")
+        return value
+
+    def validate_geofence_radius(self, value):
+        if value is not None:
+            if value <= 0:
+                raise serializers.ValidationError("Geofence radius must be a positive number greater than 0.")
+            if value > 5000:
+                raise serializers.ValidationError("Geofence radius cannot exceed 5000 meters.")
+        return value
 
 # class PurposeSerializer(serializers.ModelSerializer):
 #     name = ClientPurposeSerializer(read_only=True)

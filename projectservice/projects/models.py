@@ -35,7 +35,16 @@ class Project(models.Model):
     skip_supervisory = models.BooleanField(default=False)
     checklist_repoetory= models.BooleanField(default=False)
     maker_to_chechker=models.BooleanField(default=False)
+    latitude = models.DecimalField(max_digits=11, decimal_places=8, null=True, blank=True)
+    longitude = models.DecimalField(max_digits=11, decimal_places=8, null=True, blank=True)
+    geofence_radius = models.IntegerField(default=100)
+    geofence_enabled = models.BooleanField(default=True)
+    updated_by = models.IntegerField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
 
+    @property
+    def is_geofence_configured(self):
+        return self.latitude is not None and self.longitude is not None
 
     def clean(self):
         owners = [self.organization_id, self.company_id, self.entity_id]

@@ -30,7 +30,14 @@ from .serializers import (
 PhasePurposeLightweightSerializer, StagePhaseLightweightSerializer,
 BuildingLightweightSerializer,
 FlatLightweightSerializer,
-ProjectNameIdSerializer
+ProjectNameIdSerializer,
+SiteGeoFenceSerializer,
+SiteGeoFenceUpdateSerializer,
+)
+from .geo_fence_service import (
+    validate_site_location,
+    calculate_haversine_distance,
+    validate_coordinates,
 )
 # Base URLs for internal microservice calls
 USER_SERVICE_INTERNAL_BASE = "https://konstruct.world/users"
@@ -1423,6 +1430,110 @@ class ProjectViewSet(viewsets.ModelViewSet):
             project.save(update_fields=[attr])
 
         return Response({"id": project.id, "maker_to_checker": getattr(project, attr)}, status=status.HTTP_200_OK)
+
+    # ----------------------------
+    # Site Geo-Fencing Actions
+    # ----------------------------
+    def _is_admin(self, user):
+        if not user or not getattr(user, 'is_authenticated', False):
+            return False
+        if getattr(user, 'is_staff', False) or getattr(user, 'is_superuser', False):
+            return True
+        roles = getattr(user, 'roles', []) or []
+        if isinstance(roles, str):
+            roles = [roles]
+        return any(str(r).lower() in ("admin", "super admin", "superadmin") for r in roles)
+
+    @action(detail=True, methods=['get', 'put', 'patch'], url_path='geofence')
+    def geofence(self, request, pk=None):
+        project = self.get_object()
+
+        if request.method == 'GET':
+            serializer = SiteGeoFenceSerializer(project)
+            return Response(serializer.data, status=status.HTTP_200_OK)
+
+        # PUT/PATCH requires Admin / Super Admin
+        user = request.user
+        if not self._is_admin(user):
+            return Response(
+                {"detail": "Admin authorization required to modify site geo-fence configuration."},
+                status=status.HTTP_403_FORBIDDEN
+            )
+
+        serializer = SiteGeoFenceUpdateSerializer(data=request.data, partial=True)
+        if not serializer.is_valid():
+            return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+        validated_data = serializer.validated_data
+        updated_fields = []
+
+        if 'latitude' in validated_data:
+            project.latitude = validated_data['latitude']
+            updated_fields.append('latitude')
+
+        if 'longitude' in validated_data:
+            project.longitude = validated_data['longitude']
+            updated_fields.append('longitude')
+
+        if 'geofence_radius' in validated_data:
+            project.geofence_radius = validated_data['geofence_radius']
+            updated_fields.append('geofence_radius')
+
+        if 'geofence_enabled' in validated_data:
+            project.geofence_enabled = validated_data['geofence_enabled']
+            updated_fields.append('geofence_enabled')
+
+        user_id = getattr(user, 'id', None) or getattr(user, 'user_id', None)
+        if user_id:
+            project.updated_by = user_id
+            updated_fields.append('updated_by')
+
+        project.save(update_fields=updated_fields)
+        return Response(SiteGeoFenceSerializer(project).data, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['get'], url_path='geofence-overview')
+    def geofence_overview(self, request):
+        """
+        Returns geofence configuration overview for all projects/sites.
+        """
+        projects = self.get_queryset()
+        org_id = request.query_params.get('organization_id') or request.query_params.get('org_id')
+        if org_id:
+            try:
+                projects = projects.filter(organization_id=int(org_id))
+            except ValueError:
+                pass
+
+        serializer = SiteGeoFenceSerializer(projects, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='validate-location')
+    def validate_location(self, request, pk=None):
+        """
+        Server-side validation of user GPS against the site geofence.
+        Body: { "latitude": float, "longitude": float, "accuracy": float (optional) }
+        """
+        project = self.get_object()
+        lat = request.data.get('latitude')
+        lon = request.data.get('longitude')
+        accuracy = request.data.get('accuracy')
+
+        if lat is None or lon is None:
+            return Response(
+                {"detail": "Both 'latitude' and 'longitude' are required."},
+                status=status.HTTP_400_BAD_REQUEST
+            )
+
+        result = validate_site_location(
+            user=request.user,
+            site_or_project_id=project.id,
+            latitude=lat,
+            longitude=lon,
+            accuracy=accuracy,
+            enforce_user_access=True
+        )
+
+        return Response(result, status=status.HTTP_200_OK)
 
     # ----------------------------
     # Deep delete project across services
