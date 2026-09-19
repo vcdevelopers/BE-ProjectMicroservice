@@ -112,6 +112,30 @@ class GeoFenceAPITests(TestCase):
         self.assertEqual(float(self.nest.longitude), 72.85000000)
         self.assertEqual(self.nest.geofence_radius, 120)
 
+    def test_safety_admin_with_client_token_can_update_geofence(self):
+        """User with Safety.Admin / is_client=True (empty roles list) can update site geofence without 403."""
+        safety_admin = JWTProxyUser(
+            user_id=1136,
+            username="Safety.Admin",
+            email="SafetyAdmin@gmail.com",
+            is_client=True,
+            user_type="INTERNAL",
+            has_access=True,
+            roles=[],
+        )
+        self.client.force_authenticate(user=safety_admin)
+        payload = {
+            "latitude": 19.17866277,
+            "longitude": 72.83471670,
+            "geofence_radius": 100,
+            "geofence_enabled": True,
+        }
+        response = self.client.put(f"/projects/{self.nest.id}/geofence/", data=payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual(float(data["latitude"]), 19.17866277)
+        self.assertEqual(float(data["longitude"]), 72.83471670)
+
     def test_reject_invalid_radius(self):
         """Reject radius <= 0 or > 5000."""
         self.client.force_authenticate(user=self.admin_user)

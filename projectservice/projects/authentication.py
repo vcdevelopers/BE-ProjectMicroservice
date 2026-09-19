@@ -41,7 +41,8 @@ class InternalServiceAuth(authentication.BaseAuthentication):
 
 class JWTProxyUser:
     def __init__(self, user_id=None, username="", email="", phone_number="", has_access=False, is_client=False,
-                 user_access_id=None, project_id=None, building_id=None, zone_id=None, flat_id=None, roles=None):
+                 user_access_id=None, project_id=None, building_id=None, zone_id=None, flat_id=None, roles=None,
+                 superadmin=False, is_manager=False, user_type="", org=None, token_payload=None):
         self.id = user_id
         self.username = username
         self.email = email
@@ -54,6 +55,13 @@ class JWTProxyUser:
         self.zone_id = zone_id
         self.flat_id = flat_id
         self.roles = roles or []
+        self.superadmin = bool(superadmin)
+        self.is_superuser = bool(superadmin)
+        self.is_staff = bool(superadmin)
+        self.is_manager = bool(is_manager)
+        self.user_type = str(user_type or "")
+        self.org = org
+        self.token_payload = token_payload or {}
         self.is_authenticated = True 
 
 class JWTRemoteAuth(JWTAuthentication):
@@ -72,4 +80,9 @@ class JWTRemoteAuth(JWTAuthentication):
             zone_id=validated_token.get("zone_id"),
             flat_id=validated_token.get("flat_id"),
             roles=validated_token.get("roles", []),
+            superadmin=validated_token.get("superadmin", False),
+            is_manager=validated_token.get("is_manager", False),
+            user_type=validated_token.get("user_type", ""),
+            org=validated_token.get("org"),
+            token_payload=validated_token,
         )
