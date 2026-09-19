@@ -173,25 +173,8 @@ def validate_site_location(
     # 6. Calculate Haversine Distance
     distance = calculate_haversine_distance(user_lat, user_lon, site_lat, site_lon)
 
-    # 7. Check distance and accuracy policy
-    # Conservative validation: if distance is within radius, but (distance + accuracy) exceeds radius,
-    # or if accuracy alone is too high (uncertainty > radius or > 50m), user cannot be reliably verified.
+    # 7. Check distance
     if distance <= radius:
-        if parsed_accuracy is not None:
-            # Conservative policy: distance + accuracy must not exceed radius + 15m tolerance,
-            # and raw accuracy must be reasonable (<= 50m)
-            if (distance + parsed_accuracy > radius) and parsed_accuracy > 25.0:
-                return {
-                    "allowed": False,
-                    "status": STATUS_LOCATION_ACCURACY_TOO_LOW,
-                    "message": "Unable to reliably verify your location. Please enable high-accuracy location and try again.",
-                    "distance": distance,
-                    "accuracy": parsed_accuracy,
-                    "radius": radius,
-                    "site_id": site.id,
-                    "site_name": site.name
-                }
-
         return {
             "allowed": True,
             "status": STATUS_WITHIN_SITE,
