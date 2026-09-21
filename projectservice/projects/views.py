@@ -1530,6 +1530,30 @@ class ProjectViewSet(viewsets.ModelViewSet):
         Body: { "latitude": float, "longitude": float, "accuracy": float (optional) }
         """
         project = self.get_object()
+
+        # If geofence is disabled or not configured on this project, bypass validation
+        if not project.geofence_enabled:
+            return Response({
+                "allowed": True,
+                "status": "SITE_GEOFENCE_DISABLED",
+                "message": f"Site geo-fencing is disabled for {project.name}.",
+                "distance": None,
+                "radius": project.geofence_radius,
+                "site_id": project.id,
+                "site_name": project.name,
+            }, status=status.HTTP_200_OK)
+
+        if not project.is_geofence_configured:
+            return Response({
+                "allowed": True,
+                "status": "SITE_GEOFENCE_NOT_CONFIGURED",
+                "message": f"Site location has not been configured for {project.name}.",
+                "distance": None,
+                "radius": project.geofence_radius,
+                "site_id": project.id,
+                "site_name": project.name,
+            }, status=status.HTTP_200_OK)
+
         lat = request.data.get('latitude')
         lon = request.data.get('longitude')
         accuracy = request.data.get('accuracy')

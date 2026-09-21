@@ -154,11 +154,11 @@ def validate_site_location(
         }
 
     # 5. Check if site coordinates are configured
-    if site.latitude is None or site.longitude is None:
+    if site.latitude is None or site.longitude is None or not site.is_geofence_configured:
         return {
-            "allowed": False,
+            "allowed": True,
             "status": STATUS_SITE_NOT_CONFIGURED,
-            "message": f"Site location has not been configured for '{site.name}'. Please contact an administrator.",
+            "message": f"Site location has not been configured for '{site.name}'.",
             "distance": None,
             "accuracy": parsed_accuracy,
             "radius": site.geofence_radius,

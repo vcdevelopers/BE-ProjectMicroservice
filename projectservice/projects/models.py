@@ -44,7 +44,7 @@ class Project(models.Model):
 
     @property
     def is_geofence_configured(self):
-        return self.latitude is not None and self.longitude is not None
+        return bool(self.geofence_enabled and self.latitude is not None and self.longitude is not None)
 
     def clean(self):
         owners = [self.organization_id, self.company_id, self.entity_id]

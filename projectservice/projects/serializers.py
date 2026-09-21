@@ -338,11 +338,20 @@ class SiteGeoFenceSerializer(serializers.ModelSerializer):
         ]
 
     def get_status(self, obj):
-        if not obj.is_geofence_configured:
-            return "LOCATION_NOT_CONFIGURED"
         if not obj.geofence_enabled:
             return "GEOFENCE_DISABLED"
+        if not obj.is_geofence_configured:
+            return "LOCATION_NOT_CONFIGURED"
         return "GEOFENCE_ENABLED"
+
+    def to_representation(self, instance):
+        data = super().to_representation(instance)
+        if not instance.geofence_enabled:
+            data['latitude'] = None
+            data['longitude'] = None
+            data['is_geofence_configured'] = False
+            data['status'] = "GEOFENCE_DISABLED"
+        return data
 
 
 class SiteGeoFenceUpdateSerializer(serializers.Serializer):
