@@ -318,7 +318,32 @@ class ProjectSerializer(serializers.ModelSerializer):
         return data
 
 
+import decimal
+
+class CoordinateDecimalField(serializers.DecimalField):
+    """
+    Decimal field for geographic coordinates (latitude, longitude).
+    Automatically quantizes/rounds float or high-precision string inputs
+    to the configured decimal_places (default 16) to prevent DRF max_digits validation errors.
+    """
+    def to_internal_value(self, data):
+        if data is None or data == "":
+            return None
+        try:
+            d = decimal.Decimal(str(data).strip())
+            if not d.is_nan() and d not in (decimal.Decimal("Inf"), decimal.Decimal("-Inf")):
+                if self.decimal_places is not None:
+                    target_exp = decimal.Decimal("10") ** -self.decimal_places
+                    d = d.quantize(target_exp, rounding=decimal.ROUND_HALF_UP)
+                data = str(d)
+        except Exception:
+            pass
+        return super().to_internal_value(data)
+
+
 class SiteGeoFenceSerializer(serializers.ModelSerializer):
+    latitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
+    longitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
     is_geofence_configured = serializers.BooleanField(read_only=True)
     status = serializers.SerializerMethodField()
 
@@ -355,8 +380,8 @@ class SiteGeoFenceSerializer(serializers.ModelSerializer):
 
 
 class SiteGeoFenceUpdateSerializer(serializers.Serializer):
-    latitude = serializers.DecimalField(max_digits=11, decimal_places=8, required=False, allow_null=True)
-    longitude = serializers.DecimalField(max_digits=11, decimal_places=8, required=False, allow_null=True)
+    latitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
+    longitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
     geofence_radius = serializers.IntegerField(default=100, required=False)
     geofence_enabled = serializers.BooleanField(default=True, required=False)
 
