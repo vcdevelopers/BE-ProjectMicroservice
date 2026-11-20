@@ -276,35 +276,42 @@ class ProjectSerializer(serializers.ModelSerializer):
         if token:
             headers["Authorization"] = f"Bearer {token}"
 
-        org_id = data.get('organization_id')
-        comp_id = data.get('company_id')
-        ent_id = data.get('entity_id')
-        created_by = data.get('created_by')
+        if self.instance:
+            org_id = data.get('organization_id', getattr(self.instance, 'organization_id', None))
+            comp_id = data.get('company_id', getattr(self.instance, 'company_id', None))
+            ent_id = data.get('entity_id', getattr(self.instance, 'entity_id', None))
+            created_by = data.get('created_by', getattr(self.instance, 'created_by', None))
+        else:
+            org_id = data.get('organization_id')
+            comp_id = data.get('company_id')
+            ent_id = data.get('entity_id')
+            created_by = data.get('created_by')
 
         # Exactly one of org/company/entity must be set
         ids = [bool(org_id), bool(comp_id), bool(ent_id)]
         if sum(ids) < 1:
             raise serializers.ValidationError("Atleast one of organization_id, company_id, or entity_id must be set.")
 
-        if org_id:
+        # Only validate against external services if the field was actually provided in the request
+        if 'organization_id' in data and org_id:
             url = f"{ORGANIZATION_SERVICE_URL}{org_id}/"
             resp = requests.get(url, headers=headers)
             if resp.status_code != 200:
                 raise serializers.ValidationError({"organization_id": "Organization does not exist."})
 
-        if comp_id:
+        if 'company_id' in data and comp_id:
             url = f"{COMPANY_SERVICE_URL}{comp_id}/"
             resp = requests.get(url, headers=headers)
             if resp.status_code != 200:
                 raise serializers.ValidationError({"company_id": "Company does not exist."})
 
-        if ent_id:
+        if 'entity_id' in data and ent_id:
             url = f"{ENTITY_SERVICE_URL}{ent_id}/"
             resp = requests.get(url, headers=headers)
             if resp.status_code != 200:
                 raise serializers.ValidationError({"entity_id": "Entity does not exist."})
 
-        if created_by:
+        if 'created_by' in data and created_by:
             url = f"{USER_SERVICE_URL}{created_by}/"
             resp = requests.get(url, headers=headers)
             if resp.status_code != 200:
@@ -315,97 +322,9 @@ class ProjectSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         if instance.image and "image" in data and data["image"]:
             request = self.context.get("request")
+            if request:
+                data["image"] = request.build_absolute_uri(instance.image.url)
         return data
-
-
-import decimal
-
-class CoordinateDecimalField(serializers.DecimalField):
-    """
-    Decimal field for geographic coordinates (latitude, longitude).
-    Automatically quantizes/rounds float or high-precision string inputs
-    to the configured decimal_places (default 16) to prevent DRF max_digits validation errors.
-    """
-    def to_internal_value(self, data):
-        if data is None or data == "":
-            return None
-        try:
-            d = decimal.Decimal(str(data).strip())
-            if not d.is_nan() and d not in (decimal.Decimal("Inf"), decimal.Decimal("-Inf")):
-                if self.decimal_places is not None:
-                    target_exp = decimal.Decimal("10") ** -self.decimal_places
-                    d = d.quantize(target_exp, rounding=decimal.ROUND_HALF_UP)
-                data = str(d)
-        except Exception:
-            pass
-        return super().to_internal_value(data)
-
-
-class SiteGeoFenceSerializer(serializers.ModelSerializer):
-    latitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
-    longitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
-    is_geofence_configured = serializers.BooleanField(read_only=True)
-    status = serializers.SerializerMethodField()
-
-    class Meta:
-        model = Project
-        fields = [
-            'id',
-            'name',
-            'latitude',
-            'longitude',
-            'geofence_radius',
-            'geofence_enabled',
-            'updated_by',
-            'updated_at',
-            'is_geofence_configured',
-            'status',
-        ]
-
-    def get_status(self, obj):
-        if not obj.geofence_enabled:
-            return "GEOFENCE_DISABLED"
-        if not obj.is_geofence_configured:
-            return "LOCATION_NOT_CONFIGURED"
-        return "GEOFENCE_ENABLED"
-
-    def to_representation(self, instance):
-        data = super().to_representation(instance)
-        if not instance.geofence_enabled:
-            data['latitude'] = None
-            data['longitude'] = None
-            data['is_geofence_configured'] = False
-            data['status'] = "GEOFENCE_DISABLED"
-        return data
-
-
-class SiteGeoFenceUpdateSerializer(serializers.Serializer):
-    latitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
-    longitude = CoordinateDecimalField(max_digits=22, decimal_places=16, required=False, allow_null=True)
-    geofence_radius = serializers.IntegerField(default=100, required=False)
-    geofence_enabled = serializers.BooleanField(default=True, required=False)
-
-    def validate_latitude(self, value):
-        if value is not None:
-            f_val = float(value)
-            if not (-90.0 <= f_val <= 90.0):
-                raise serializers.ValidationError("Latitude must be between -90 and 90 degrees.")
-        return value
-
-    def validate_longitude(self, value):
-        if value is not None:
-            f_val = float(value)
-            if not (-180.0 <= f_val <= 180.0):
-                raise serializers.ValidationError("Longitude must be between -180 and 180 degrees.")
-        return value
-
-    def validate_geofence_radius(self, value):
-        if value is not None:
-            if value <= 0:
-                raise serializers.ValidationError("Geofence radius must be a positive number greater than 0.")
-            if value > 5000:
-                raise serializers.ValidationError("Geofence radius cannot exceed 5000 meters.")
-        return value
 
 # class PurposeSerializer(serializers.ModelSerializer):
 #     name = ClientPurposeSerializer(read_only=True)
