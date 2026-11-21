@@ -14,7 +14,7 @@ from .views import (
     CategoriesByProjectView,FLatssbyProjectId,BuildingToFlatsByProject,TransferRuleViewSet,
     LevelsWithFlatsByBuilding,ProjectsByOrganizationView,CategorySimpleViewSet,ProjectsByIdsAPIView,ProjectsByOwnershipParamView,
     OrgProjectUserSummaryAPIView,UnitListAPIView,
-AllPurposeListCreateAPIView,StageInfoAPIView,
+AllPurposeListCreateAPIView,AllPurposeDetailAPIView,StageInfoAPIView,
     ClientPurposeCreateAPIView,
     ClientPurposeListAPIView,
     ClientPurposeSoftDeleteAPIView,
@@ -133,6 +133,7 @@ path(
     path('units-by-id/', UnitListAPIView.as_view(), name='unit-list-api'),
 
     path('all-purposes/', AllPurposeListCreateAPIView.as_view(), name='all-purpose-list-create'),
+    path('all-purposes/<int:pk>/', AllPurposeDetailAPIView.as_view(), name='all-purpose-detail'),
     path("projects/<int:project_id>/activate-purpose/", ActivateProjectPurposeView.as_view(), name="activate-project-purpose"),
     # Assign a purpose to a client (POST)
     path('client-purpose/', ClientPurposeCreateAPIView.as_view(), name='client-purpose-create'),
