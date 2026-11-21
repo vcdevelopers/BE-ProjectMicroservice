@@ -157,6 +157,41 @@ class GeoFenceAPITests(TestCase):
         response = self.client.put(f"/projects/{self.nest.id}/geofence/", data={"latitude": 95.0}, format="json")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_update_geofence_with_more_than_11_digits_coordinates(self):
+        """Coordinates with more than 11 digits (e.g., 16-17 digits) are accepted without max_digits errors."""
+        self.client.force_authenticate(user=self.admin_user)
+        payload = {
+            "latitude": 19.166437267087613,
+            "longitude": 72.94159258129282,
+            "geofence_radius": 200,
+            "geofence_enabled": True,
+        }
+        response = self.client.put(f"/projects/{self.nest.id}/geofence/", data=payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertAlmostEqual(float(data["latitude"]), 19.166437267087613, places=12)
+        self.assertAlmostEqual(float(data["longitude"]), 72.94159258129282, places=12)
+
+        self.nest.refresh_from_db()
+        self.assertAlmostEqual(float(self.nest.latitude), 19.166437267087613, places=12)
+        self.assertAlmostEqual(float(self.nest.longitude), 72.94159258129282, places=12)
+        self.assertEqual(self.nest.geofence_radius, 200)
+
+    def test_update_geofence_with_ultra_high_precision_quantizes_gracefully(self):
+        """Coordinates with 25+ digits string inputs gracefully quantize without max_digits errors."""
+        self.client.force_authenticate(user=self.admin_user)
+        payload = {
+            "latitude": "19.16643726708761345678901234",
+            "longitude": "72.94159258129282012345678901",
+            "geofence_radius": 250,
+            "geofence_enabled": True,
+        }
+        response = self.client.put(f"/projects/{self.nest.id}/geofence/", data=payload, format="json")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertAlmostEqual(float(data["latitude"]), 19.166437267087613, places=12)
+        self.assertAlmostEqual(float(data["longitude"]), 72.94159258129282, places=12)
+
     def test_geofence_overview_endpoint(self):
         """GET /projects/geofence-overview/ returns list of all sites with geofence info."""
         self.client.force_authenticate(user=self.admin_user)

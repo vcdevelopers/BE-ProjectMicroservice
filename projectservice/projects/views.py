@@ -685,7 +685,15 @@ class AllPurposeListCreateAPIView(generics.ListCreateAPIView):
     serializer_class = AllPurposeSerializer
 
     def perform_create(self, serializer):
-        serializer.save(created_by=self.request.user.id)
+        user_id = getattr(self.request.user, "id", None)
+        serializer.save(created_by=user_id or 1)
+
+
+class AllPurposeDetailAPIView(generics.RetrieveUpdateDestroyAPIView):
+    queryset = AllPurpose.objects.all()
+    serializer_class = AllPurposeSerializer
+    permission_classes = [permissions.IsAuthenticated]
+
 
 
 class ClientPurposeCreateAPIView(generics.CreateAPIView):
