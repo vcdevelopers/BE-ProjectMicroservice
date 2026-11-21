@@ -322,8 +322,19 @@ class ProjectSerializer(serializers.ModelSerializer):
         data = super().to_representation(instance)
         if instance.image and "image" in data and data["image"]:
             request = self.context.get("request")
+            img_url = instance.image.url
             if request:
-                data["image"] = request.build_absolute_uri(instance.image.url)
+                # Ensure /projects prefix is preserved for Nginx reverse-proxy
+                if img_url.startswith('/media/'):
+                    img_url = '/projects' + img_url
+                data["image"] = request.build_absolute_uri(img_url)
+            else:
+                if img_url.startswith('/media/'):
+                    data["image"] = 'https://konstruct.world/projects' + img_url
+                elif not img_url.startswith(('http://', 'https://')):
+                    data["image"] = f'https://konstruct.world/projects/media/{img_url.lstrip("/")}'
+                else:
+                    data["image"] = img_url
         return data
 
 # class PurposeSerializer(serializers.ModelSerializer):
