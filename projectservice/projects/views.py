@@ -843,12 +843,14 @@ class CategoryTreeByProjectAPIView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
-        project_id = request.query_params.get('project')
-        if not project_id:
+        project_id = request.query_params.get('project') or request.query_params.get('project_id')
+        if not project_id or str(project_id).strip().lower() in ['undefined', 'null', 'none', '']:
             return Response({'detail': 'Missing project parameter'}, status=400)
-        categories = Category.objects.filter(project_id=project_id)
+        try:
+            categories = Category.objects.filter(project_id=int(project_id))
+        except (ValueError, TypeError):
+            return Response({'detail': 'Invalid project parameter'}, status=400)
         serializer = CategoryTreeSerializer(categories, many=True)
-        print(serializer.data)
         return Response(serializer.data)
     
 
@@ -901,10 +903,13 @@ class CategorySimpleViewSet(viewsets.ModelViewSet):
 
         queryset = Category.objects.all()
 
-        project_id = self.request.query_params.get("project_id")
+        project_id = self.request.query_params.get("project_id") or self.request.query_params.get("project")
 
-        if project_id:
-            queryset = queryset.filter(project=project_id)
+        if project_id and str(project_id).strip().lower() not in ["undefined", "null", "none", ""]:
+            try:
+                queryset = queryset.filter(project=int(project_id))
+            except (ValueError, TypeError):
+                queryset = queryset.none()
 
         return queryset.order_by("name")
 
