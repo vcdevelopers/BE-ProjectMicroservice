@@ -1062,6 +1062,46 @@ class ProjectViewSet(viewsets.ModelViewSet):
         context['auth_token'] = token
         return context
 
+    def destroy(self, request, *args, **kwargs):
+        user = request.user
+        is_super = (
+            getattr(user, "superadmin", False) or
+            getattr(user, "is_superuser", False) or
+            getattr(user, "is_staff", False)
+        )
+        if not is_super:
+            return Response(
+                {"detail": "Only Super Admin can delete a project."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        project = self.get_object()
+        project_id = project.id
+
+        auth_header = request.headers.get("Authorization", "")
+        headers = {"Authorization": auth_header} if auth_header else {}
+
+        # 1. Best-effort cleanup across other microservices
+        try:
+            user_url = f"{USER_SERVICE_INTERNAL_BASE}/internal/projects/{project_id}/deep-delete/"
+            requests.delete(user_url, headers=headers, timeout=5)
+        except Exception as e:
+            print(f"User service deep-delete skipped for project {project_id}: {e}")
+
+        try:
+            checklist_url = f"{CHECKLIST_SERVICE_INTERNAL_BASE}/internal/projects/{project_id}/deep-delete/"
+            requests.delete(checklist_url, headers=headers, timeout=5)
+        except Exception as e:
+            print(f"Checklist service deep-delete skipped for project {project_id}: {e}")
+
+        # 2. Delete project and all related database records (models cascade)
+        project.delete()
+
+        return Response(
+            {"detail": "Project deleted successfully."},
+            status=status.HTTP_200_OK,
+        )
+
     # ----------------------------
     # Convenience: read current flags
     # ----------------------------
@@ -1276,6 +1316,46 @@ class ProjectViewSet(viewsets.ModelViewSet):
             token = auth_header.split(' ')[1]
         context['auth_token'] = token
         return context
+
+    def destroy(self, request, *args, **kwargs):
+        user = request.user
+        is_super = (
+            getattr(user, "superadmin", False) or
+            getattr(user, "is_superuser", False) or
+            getattr(user, "is_staff", False)
+        )
+        if not is_super:
+            return Response(
+                {"detail": "Only Super Admin can delete a project."},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        project = self.get_object()
+        project_id = project.id
+
+        auth_header = request.headers.get("Authorization", "")
+        headers = {"Authorization": auth_header} if auth_header else {}
+
+        # 1. Best-effort cleanup across other microservices
+        try:
+            user_url = f"{USER_SERVICE_INTERNAL_BASE}/internal/projects/{project_id}/deep-delete/"
+            requests.delete(user_url, headers=headers, timeout=5)
+        except Exception as e:
+            print(f"User service deep-delete skipped for project {project_id}: {e}")
+
+        try:
+            checklist_url = f"{CHECKLIST_SERVICE_INTERNAL_BASE}/internal/projects/{project_id}/deep-delete/"
+            requests.delete(checklist_url, headers=headers, timeout=5)
+        except Exception as e:
+            print(f"Checklist service deep-delete skipped for project {project_id}: {e}")
+
+        # 2. Delete project and all related database records (models cascade)
+        project.delete()
+
+        return Response(
+            {"detail": "Project deleted successfully."},
+            status=status.HTTP_200_OK,
+        )
 
     # ----------------------------
     # Convenience: read current flags
